@@ -1,0 +1,9 @@
+ext {
+    extName = 'Hitomi.la'
+    extClass = '.Hitomi'
+    extVersionCode = Integer.parseInt(System.getenv('EXT_VERSION_CODE') ?: '1')
+    pkgNameSuffix = 'zh.hitomi'
+    nsfw = 1
+}
+
+apply from: "$rootDir/common.gradle"

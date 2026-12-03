@@ -1,0 +1,85 @@
+name: Build Hitomi APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      EXT_VERSION_CODE: ${{ github.run_number }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Restore signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "Missing repository secret SIGNING_KEYSTORE_B64"
+            exit 1
+          fi
+          mkdir -p signing
+          printf '%s' "$KEYSTORE_B64" | base64 -d > signing/repo.keystore
+
+      - name: Build release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          KEYSTORE_ALIAS: hitomi
+        run: gradle :src-zh-hitomi:assembleRelease --no-daemon
+
+      - name: Rename APK
+        run: cp src/zh/hitomi/build/outputs/apk/release/src-zh-hitomi-release.apk hitomi-zh.apk
+
+      - name: Generate repository index
+        env:
+          REPO: ${{ github.repository }}
+        run: python3 scripts/make_index.py
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hitomi-zh
+          path: hitomi-zh.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Hitomi 中文源（最新）
+          body: |
+            自动构建的 Tachimanga 用 Hitomi 扩展。
+            下载 hitomi-zh.apk 后，在 Tachimanga 的「浏览 → 扩展 → +」里导入。
+          files: hitomi-zh.apk
+          make_latest: true
+
+      - name: Publish extension repo branch
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./public
+          publish_branch: repo
+          force_orphan: true

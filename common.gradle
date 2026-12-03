@@ -1,0 +1,80 @@
+apply plugin: 'com.android.application'
+apply plugin: 'kotlin-android'
+
+// Valores por defecto — cada extensión los sobreescribe en su build.gradle
+if (!project.ext.has('libVersion')) ext.libVersion = '1.6.0-rc1'
+if (!project.ext.has('nsfw'))       ext.nsfw = 0
+
+android {
+    compileSdk 34
+    namespace "eu.kanade.tachiyomi.extension.${pkgNameSuffix}"
+
+    defaultConfig {
+        minSdk 21
+        targetSdk 34
+        applicationId "eu.kanade.tachiyomi.extension.${pkgNameSuffix}"
+        versionCode extVersionCode
+        versionName "1.4.${extVersionCode}"
+
+        addManifestPlaceholders([
+            appName     : "Tachiyomi: ${extName}",
+            extClass    : extClass,
+            nsfw        : project.ext.nsfw,
+        ])
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile 'AndroidManifest.xml'
+            java.srcDirs    = ['src']
+            res.srcDirs     = ['res']
+            assets.srcDirs  = ['assets']
+        }
+    }
+
+    // Llave fija del repositorio, restaurada en CI desde un secreto. Sin ella
+    // cada corrida firma con un debug.keystore distinto y el fingerprint de
+    // repo.json deja de calzar. Si no esta, caigo a la firma debug por defecto.
+    def repoKeystore = rootProject.file('signing/repo.keystore')
+    def repoKeystorePass = System.getenv('KEYSTORE_PASSWORD')
+
+    if (repoKeystore.exists() && repoKeystorePass) {
+        signingConfigs {
+            repo {
+                storeFile     repoKeystore
+                storePassword repoKeystorePass
+                keyAlias      System.getenv('KEYSTORE_ALIAS') ?: 'tachimanga'
+                keyPassword   repoKeystorePass
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            if (repoKeystore.exists() && repoKeystorePass) {
+                signingConfig signingConfigs.repo
+            }
+        }
+        release {
+            minifyEnabled false
+            if (repoKeystore.exists() && repoKeystorePass) {
+                signingConfig signingConfigs.repo
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+
+    kotlinOptions {
+        jvmTarget = '11'
+    }
+}
+
+dependencies {
+    compileOnly "com.github.mihonapp:extensions-lib:${libVersion}"
+    compileOnly 'com.squareup.okhttp3:okhttp:4.12.0'
+    compileOnly 'org.jsoup:jsoup:1.17.2'
+}

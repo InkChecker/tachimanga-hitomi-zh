@@ -1,0 +1,4 @@
+rootProject.name = 'hitomi-tachimanga'
+
+include ':src-zh-hitomi'
+project(':src-zh-hitomi').projectDir = new File('src/zh/hitomi')

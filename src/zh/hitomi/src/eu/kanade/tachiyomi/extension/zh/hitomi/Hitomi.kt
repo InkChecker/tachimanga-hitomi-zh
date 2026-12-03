@@ -1,0 +1,725 @@
+package eu.kanade.tachiyomi.extension.zh.hitomi
+
+import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.source.model.Filter
+import eu.kanade.tachiyomi.source.model.FilterList
+import eu.kanade.tachiyomi.source.model.MangasPage
+import eu.kanade.tachiyomi.source.model.Page
+import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.source.model.UpdateStrategy
+import eu.kanade.tachiyomi.source.online.HttpSource
+import okhttp3.Headers
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import org.json.JSONObject
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import java.net.URLDecoder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.concurrent.Executors
+
+class Hitomi : HttpSource() {
+
+    override val name = "Hitomi.la"
+    override val baseUrl = "https://hitomi.la"
+    override val lang = "zh"
+    override val supportsLatest = true
+
+    private val ltnUrl = "https://ltn.gold-usergeneratedcontent.net"
+    private val pageSize = 25
+
+    private val typeParams = arrayOf("", "doujinshi", "manga", "artistcg", "gamecg", "imageset", "anime")
+
+    @Volatile
+    private var pendingIds: List<Int>? = null
+
+    @Volatile
+    private var pendingHasNext: Boolean? = null
+
+    @Volatile
+    private var titleSortCache: TitleSortCache? = null
+
+    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
+        .add("Referer", baseUrl)
+        .add("Origin", baseUrl)
+
+    // ======================== 热门 / 最新 ========================
+
+    override fun popularMangaRequest(page: Int): Request =
+        nozomiRequest("popular/year-all.nozomi", page)
+
+    override fun popularMangaParse(response: Response): MangasPage =
+        nozomiParse(response)
+
+    override fun latestUpdatesRequest(page: Int): Request =
+        nozomiRequest("index-all.nozomi", page)
+
+    override fun latestUpdatesParse(response: Response): MangasPage =
+        nozomiParse(response)
+
+    // ======================== 搜索 ========================
+
+    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
+        val langFilter = filters.filterIsInstance<LanguageFilter>().firstOrNull()
+        val sortFilter = filters.filterIsInstance<SortFilter>().firstOrNull()
+        val typeFilter = filters.filterIsInstance<TypeFilter>().firstOrNull()
+        val seriesFilter = filters.filterIsInstance<SeriesFilter>().firstOrNull()
+        val artistFilter = filters.filterIsInstance<ArtistFilter>().firstOrNull()
+        val characterFilter = filters.filterIsInstance<CharacterFilter>().firstOrNull()
+
+        val lang = when (langFilter?.state ?: 0) {
+            1 -> "english"
+            2 -> "spanish"
+            3 -> "chinese"
+            4 -> "japanese"
+            else -> "all"
+        }
+
+        val sortIndex = sortFilter?.state?.index ?: 0
+        val sortPrefix = when (sortIndex) {
+            1 -> "date/published/"
+            2 -> "popular/today/"
+            3 -> "popular/week/"
+            4 -> "popular/month/"
+            5 -> "popular/year/"
+            else -> ""
+        }
+
+        val start = (page - 1) * pageSize
+
+        fun idsPage(ids: List<Int>, hasNext: Boolean): Request {
+            pendingIds = ids
+            pendingHasNext = hasNext
+            return GET("$ltnUrl/index-all.nozomi", headersBuilder().add("Range", "bytes=0-3").build())
+        }
+
+        if (query.isNotBlank()) {
+            val q = query.trim().lowercase(Locale.ROOT).replace('_', ' ')
+            when {
+                q.startsWith("female:") || q.startsWith("male:") -> {
+                    return nozomiRequest("tag/$sortPrefix${q.replace(" ", "%20")}-$lang.nozomi", page)
+                }
+                q.contains(':') -> {
+                    val area = q.substringBefore(':').trim()
+                    val tag = q.substringAfter(':').trim().replace(" ", "%20")
+                    return nozomiRequest("$area/$sortPrefix$tag-$lang.nozomi", page)
+                }
+                else -> {
+                    val allIds = titleSearch(q)
+                    if (allIds != null) {
+                        if (sortIndex in 2..5) {
+                            val nozomiPath = when (sortIndex) {
+                                2 -> "popular/today-all.nozomi"
+                                3 -> "popular/week-all.nozomi"
+                                4 -> "popular/month-all.nozomi"
+                                else -> "popular/year-all.nozomi"
+                            }
+                            val cache = fillSortedIds(
+                                "$q|$sortIndex",
+                                nozomiPath,
+                                allIds.toHashSet(),
+                                start + pageSize + 1,
+                            )
+                            return idsPage(
+                                cache.ids.drop(start).take(pageSize),
+                                cache.ids.size > start + pageSize || !cache.eof,
+                            )
+                        }
+                        return idsPage(
+                            allIds.drop(start).take(pageSize),
+                            allIds.size > start + pageSize,
+                        )
+                    }
+
+                    // galleriesindex 查不到时，退化为按标签路径搜索
+                    val rawPath = resolveTagPath(q).removeSuffix("-all.nozomi") + "-$lang.nozomi"
+                    return nozomiRequest(withSort(rawPath, sortPrefix), page)
+                }
+            }
+        }
+
+        seriesFilter?.state?.takeIf { it.isNotBlank() }?.let {
+            val s = it.trim().lowercase(Locale.ROOT).replace(" ", "%20")
+            return nozomiRequest("series/$sortPrefix$s-$lang.nozomi", page)
+        }
+        artistFilter?.state?.takeIf { it.isNotBlank() }?.let {
+            val s = it.trim().lowercase(Locale.ROOT).replace(" ", "%20")
+            return nozomiRequest("artist/$sortPrefix$s-$lang.nozomi", page)
+        }
+        characterFilter?.state?.takeIf { it.isNotBlank() }?.let {
+            val s = it.trim().lowercase(Locale.ROOT).replace(" ", "%20")
+            return nozomiRequest("character/$sortPrefix$s-$lang.nozomi", page)
+        }
+        typeFilter?.let {
+            val type = typeParams.getOrNull(it.state).orEmpty()
+            if (type.isNotEmpty()) {
+                return nozomiRequest("type/$sortPrefix$type-all.nozomi", page)
+            }
+        }
+
+        val path = when (sortIndex) {
+            1 -> "date/published-$lang.nozomi"
+            2 -> "popular/today-$lang.nozomi"
+            3 -> "popular/week-$lang.nozomi"
+            4 -> "popular/month-$lang.nozomi"
+            5 -> "popular/year-$lang.nozomi"
+            else -> "index-$lang.nozomi"
+        }
+        return nozomiRequest(path, page)
+    }
+
+    override fun searchMangaParse(response: Response): MangasPage {
+        val ids = pendingIds
+        if (ids != null) {
+            val hasNext = pendingHasNext ?: false
+            pendingIds = null
+            pendingHasNext = null
+            return idsToMangasPage(ids, hasNext)
+        }
+        return nozomiParse(response)
+    }
+
+    // ======================== 详情 ========================
+
+    override fun mangaDetailsRequest(manga: SManga): Request {
+        val id = manga.url.removePrefix("/galleries/")
+        return GET("$ltnUrl/galleryblock/$id.html", headersBuilder().build())
+    }
+
+    override fun mangaDetailsParse(response: Response): SManga {
+        Translations.ensureLoaded(client, headers)
+        val doc = Jsoup.parse(response.body!!.string())
+        val href = doc.selectFirst("h1.lillie a")?.attr("href") ?: ""
+        val id = href.substringAfterLast('-').removeSuffix(".html")
+        return SManga.create().apply {
+            title = doc.selectFirst("h1.lillie a")?.text() ?: "Unknown"
+            url = "/galleries/$id"
+            artist = doc.select(".artist-list li a").joinToString { it.text() }
+            author = artist
+            genre = parseGenres(doc)
+            description = buildString {
+                doc.select(".series-list li a").firstOrNull()?.text()
+                    ?.takeIf { it.isNotEmpty() }?.let { append("系列：$it\n") }
+                doc.select("tr").forEach { row ->
+                    val label = row.selectFirst("td")?.text() ?: return@forEach
+                    val value = row.select("td").getOrNull(1)?.text() ?: return@forEach
+                    when (label) {
+                        "Type" -> append("类型：$value\n")
+                        "Language" -> append("语言：$value\n")
+                    }
+                }
+                if (Translations.isReady) {
+                    append("标签译名来自 EhTagTranslation（CC BY-NC-SA）")
+                }
+            }
+            status = SManga.COMPLETED
+            update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
+            thumbnail_url = doc.selectFirst(".dj-img1 img, .cg-img1 img")?.attr("data-src")
+                ?.let { if (it.startsWith("//")) "https:$it" else it }
+                ?.replace("//tn.hitomi.la/", "//tn.gold-usergeneratedcontent.net/")
+        }
+    }
+
+    private fun parseGenres(doc: Document): String {
+        return doc.select(".relatedtags li a").mapNotNull { el ->
+            var path = el.attr("href")
+                .removeSuffix("-all.html")
+                .removeSuffix(".html")
+                .removePrefix("/")
+            if (path.isEmpty()) return@mapNotNull null
+            path = when {
+                path.startsWith("tag/") -> path.removePrefix("tag/")
+                path.startsWith("series/") -> "series:" + path.removePrefix("series/")
+                path.startsWith("character/") -> "character:" + path.removePrefix("character/")
+                path.startsWith("artist/") -> "artist:" + path.removePrefix("artist/")
+                path.startsWith("group/") -> "group:" + path.removePrefix("group/")
+                path.startsWith("language/") -> "language:" + path.removePrefix("language/")
+                path.startsWith("type/") -> "type:" + path.removePrefix("type/")
+                else -> path
+            }
+            Translations.translate(path)
+        }.distinct().joinToString(", ")
+    }
+
+    // ======================== 章节 ========================
+
+    override fun chapterListRequest(manga: SManga): Request = mangaDetailsRequest(manga)
+
+    override fun chapterListParse(response: Response): List<SChapter> {
+        val doc = Jsoup.parse(response.body!!.string())
+        val href = doc.selectFirst("h1.lillie a")?.attr("href") ?: ""
+        val id = href.substringAfterLast('-').removeSuffix(".html")
+        val title = doc.selectFirst("h1.lillie a")?.text() ?: "Chapter 1"
+        return listOf(
+            SChapter.create().apply {
+                name = title
+                url = "/reader/$id.html"
+                chapter_number = 1f
+                date_upload = try {
+                    val dateText = doc.selectFirst("p.dj-date, p.cg-date, .date")?.text()?.trim() ?: ""
+                    SimpleDateFormat("yyyy-MM-dd HH:mm:ssX", Locale.ENGLISH).parse(dateText)?.time ?: 0L
+                } catch (_: Exception) {
+                    0L
+                }
+            },
+        )
+    }
+
+    // ======================== 页 ========================
+
+    override fun pageListRequest(chapter: SChapter): Request {
+        val id = chapter.url.removePrefix("/reader/").removeSuffix(".html")
+        return GET(
+            "$ltnUrl/galleries/$id.js",
+            headersBuilder().set("Referer", "$baseUrl/reader/$id.html").build(),
+        )
+    }
+
+    override fun pageListParse(response: Response): List<Page> {
+        val gg = fetchGg()
+        val js = if (response.isSuccessful) {
+            response.body!!.string()
+        } else {
+            val id = response.request.url.pathSegments.last().removeSuffix(".js")
+            client.newCall(
+                GET("$ltnUrl/galleries/$id.js", headersBuilder().build()),
+            ).execute().body?.string() ?: return emptyList()
+        }
+        val obj = parseGalleryJs(js)
+        val galleryId = obj.optString("id")
+        val files = obj.optJSONArray("files") ?: return emptyList()
+
+        return (0 until files.length()).map { i ->
+            val file = files.getJSONObject(i)
+            val hash = file.optString("hash")
+            val name = file.optString("name")
+            val hasWebp = file.optInt("haswebp") == 1
+            val hasAvif = file.optInt("hasavif") == 1
+            Page(i, "$baseUrl/reader/$galleryId.html", buildImageUrl(hash, name, hasWebp, hasAvif, gg))
+        }
+    }
+
+    override fun imageUrlParse(response: Response) =
+        throw UnsupportedOperationException("Not used.")
+
+    override fun imageRequest(page: Page): Request =
+        GET(page.imageUrl!!, headersBuilder().set("Referer", "$baseUrl/reader/").build())
+
+    // ======================== 筛选器 ========================
+
+    override fun getFilterList() = FilterList(
+        Filter.Header("按字段搜索（留空忽略）"),
+        SeriesFilter(),
+        ArtistFilter(),
+        CharacterFilter(),
+        Filter.Separator(),
+        LanguageFilter(),
+        SortFilter(),
+        Filter.Separator(),
+        Filter.Header("或按类型筛选"),
+        TypeFilter(),
+    )
+
+    class SeriesFilter : Filter.Text("系列")
+    class ArtistFilter : Filter.Text("画师")
+    class CharacterFilter : Filter.Text("角色")
+
+    class LanguageFilter : Filter.Select<String>(
+        "语言",
+        arrayOf("全部", "英语", "西班牙语", "中文", "日语"),
+    )
+
+    class SortFilter : Filter.Sort(
+        "排序",
+        arrayOf("日期添加", "日期发布", "今日热门", "本周热门", "本月热门", "本年热门"),
+        Filter.Sort.Selection(0, false),
+    )
+
+    class TypeFilter : Filter.Select<String>(
+        "类型",
+        arrayOf("全部", "同人志", "漫画", "画师CG", "游戏CG", "图集", "动画"),
+    )
+
+    // ======================== 列表解析 ========================
+
+    private fun idsToMangasPage(ids: List<Int>, hasNext: Boolean): MangasPage {
+        if (ids.isEmpty()) return MangasPage(emptyList(), false)
+        val executor = Executors.newFixedThreadPool(minOf(ids.size, 5))
+        val futures = ids.map { id ->
+            executor.submit<SManga> {
+                val blockResp = client.newCall(
+                    GET("$ltnUrl/galleryblock/$id.html", headersBuilder().build()),
+                ).execute()
+                parseGalleryBlock(id, blockResp)
+            }
+        }
+        val mangas = futures.mapNotNull { runCatching { it.get() }.getOrNull() }
+        executor.shutdown()
+        return MangasPage(mangas, hasNext)
+    }
+
+    private fun nozomiParse(response: Response): MangasPage {
+        val ids = parseNozomiBinary(response.body!!.bytes())
+        return idsToMangasPage(ids, ids.size == pageSize)
+    }
+
+    private fun parseGalleryBlock(id: Int, response: Response): SManga {
+        val doc = Jsoup.parse(response.body!!.string())
+        return SManga.create().apply {
+            url = "/galleries/$id"
+            title = doc.selectFirst("h1.lillie a")?.text() ?: "Gallery #$id"
+            thumbnail_url = doc.selectFirst(".dj-img1 img, .cg-img1 img")?.attr("data-src")
+                ?.let { if (it.startsWith("//")) "https:$it" else it }
+                ?.replace("//tn.hitomi.la/", "//tn.gold-usergeneratedcontent.net/")
+        }
+    }
+
+    private fun nozomiRequest(path: String, page: Int): Request {
+        val start = (page - 1) * pageSize * 4
+        val end = start + pageSize * 4 - 1
+        return GET(
+            "$ltnUrl/$path",
+            headersBuilder().add("Range", "bytes=$start-$end").build(),
+        )
+    }
+
+    private fun parseNozomiBinary(bytes: ByteArray): List<Int> {
+        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+        val ids = mutableListOf<Int>()
+        while (buffer.remaining() >= 4) ids.add(buffer.int)
+        return ids
+    }
+
+    private fun parseGalleryJs(js: String): JSONObject {
+        val cleaned = js.trim()
+            .removePrefix("var galleryinfo = ")
+            .removePrefix("let galleryinfo = ")
+            .removePrefix("const galleryinfo = ")
+            .trimEnd(';', '\n', '\r', ' ')
+        return JSONObject(cleaned)
+    }
+
+    private data class GgData(val b: String, val mCases: Set<Int>, val oDefault: Int)
+
+    private fun fetchGg(): GgData {
+        val js = client.newCall(
+            GET("$ltnUrl/gg.js", headersBuilder().set("Referer", baseUrl).build()),
+        ).execute().body?.string() ?: return GgData("", emptySet(), 0)
+        val b = Regex("""b:\s*'([^']+)'""").find(js)?.groupValues?.get(1) ?: ""
+        val mCases = Regex("""case\s+(\d+):""").findAll(js)
+            .map { it.groupValues[1].toInt() }.toSet()
+        val oDefault = Regex("""var o = (\d)""").find(js)?.groupValues?.get(1)?.toInt() ?: 0
+        return GgData(b, mCases, oDefault)
+    }
+
+    private fun ggS(hash: String): Int {
+        val last3 = hash.takeLast(3)
+        val g2 = last3.last().toString()
+        val g1 = last3.dropLast(1)
+        return (g2 + g1).toInt(16)
+    }
+
+    private fun buildImageUrl(
+        hash: String,
+        name: String,
+        hasWebp: Boolean,
+        hasAvif: Boolean,
+        gg: GgData,
+    ): String {
+        if (hash.isEmpty()) return ""
+        val s = ggS(hash)
+        val m = if (s in gg.mCases) 1 - gg.oDefault else gg.oDefault
+        val path = "${gg.b}$s/$hash"
+        return when {
+            hasWebp -> "https://w${1 + m}.gold-usergeneratedcontent.net/$path.webp"
+            hasAvif -> "https://a${1 + m}.gold-usergeneratedcontent.net/$path.avif"
+            else -> {
+                val ext = name.substringAfterLast('.', "jpg")
+                "https://${(97 + m).toChar()}a.hitomi.la/images/$path.$ext"
+            }
+        }
+    }
+
+    // ======================== 文字搜索的 B 树 ========================
+
+    private fun titleSearch(query: String): List<Int>? {
+        try {
+            val words = query.trim().lowercase(Locale.ROOT).split("\\s+".toRegex()).filter { it.isNotEmpty() }
+            if (words.isEmpty()) return null
+
+            val ts = System.currentTimeMillis()
+            val version = client.newCall(
+                GET("$ltnUrl/galleriesindex/version?_=$ts", headersBuilder().build()),
+            ).execute().body?.string()?.trim() ?: return null
+
+            val indexUrl = "$ltnUrl/galleriesindex/galleries.$version.index"
+            val dataUrl = "$ltnUrl/galleriesindex/galleries.$version.data"
+            val md = MessageDigest.getInstance("SHA-256")
+
+            val firstKey = md.digest(words[0].toByteArray(Charsets.UTF_8)).take(4).toByteArray()
+            val firstRef = bTreeNodeSearch(indexUrl, firstKey) ?: return emptyList()
+            val firstIds = fetchAllIds(dataUrl, firstRef.first, firstRef.second)
+            val resultSet = firstIds.toHashSet()
+
+            for (i in 1 until words.size) {
+                if (resultSet.isEmpty()) return emptyList()
+                val key = md.digest(words[i].toByteArray(Charsets.UTF_8)).take(4).toByteArray()
+                val dataRef = bTreeNodeSearch(indexUrl, key) ?: return emptyList()
+                resultSet.retainAll(fetchAllIds(dataUrl, dataRef.first, dataRef.second).toHashSet())
+            }
+
+            return firstIds.filter { it in resultSet }
+        } catch (_: Exception) {
+        }
+        return null
+    }
+
+    private fun fetchAllIds(dataUrl: String, offset: Long, length: Int): List<Int> {
+        val data = fetchRange(dataUrl, offset, offset + length - 1) ?: return emptyList()
+        val buf = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN)
+        if (buf.remaining() >= 4) buf.int
+        return buildList { while (buf.remaining() >= 4) add(buf.int) }
+    }
+
+    private fun bTreeNodeSearch(indexUrl: String, key: ByteArray): Pair<Long, Int>? {
+        var nodeAddress = 0L
+        repeat(64) {
+            val nodeData = fetchRange(indexUrl, nodeAddress, nodeAddress + 463) ?: return null
+            val buf = ByteBuffer.wrap(nodeData).order(ByteOrder.BIG_ENDIAN)
+
+            val numKeys = buf.int
+            if (numKeys == 0) return null
+
+            val keys = mutableListOf<ByteArray>()
+            for (i in 0 until numKeys) {
+                val keySize = buf.int
+                if (keySize <= 0 || keySize > 32) return null
+                val keyData = ByteArray(keySize)
+                buf.get(keyData)
+                keys.add(keyData)
+            }
+
+            val numDatas = buf.int
+            val datas = mutableListOf<Pair<Long, Int>>()
+            for (i in 0 until numDatas) {
+                val offset = buf.long
+                val length = buf.int
+                datas.add(Pair(offset, length))
+            }
+
+            val subnodes = (0..16).map { buf.long }
+
+            var nextAddr = 0L
+            for (i in keys.indices) {
+                val cmp = compareByteArrays(key, keys[i])
+                when {
+                    cmp == 0 -> return datas.getOrNull(i)
+                    cmp < 0 -> {
+                        nextAddr = subnodes.getOrElse(i) { 0L }
+                        break
+                    }
+                    i == keys.lastIndex -> nextAddr = subnodes.getOrElse(i + 1) { 0L }
+                }
+            }
+            if (nextAddr == 0L) return null
+            nodeAddress = nextAddr
+        }
+        return null
+    }
+
+    private fun compareByteArrays(a: ByteArray, b: ByteArray): Int {
+        for (i in 0 until minOf(a.size, b.size)) {
+            val diff = (a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF)
+            if (diff != 0) return diff
+        }
+        return a.size - b.size
+    }
+
+    private fun fetchRange(url: String, start: Long, end: Long): ByteArray? {
+        val resp = client.newCall(
+            GET(url, headersBuilder().add("Range", "bytes=$start-$end").build()),
+        ).execute()
+        return if (resp.isSuccessful || resp.code == 206) resp.body?.bytes() else null
+    }
+
+    private fun resolveTagPath(query: String): String {
+        try {
+            val encoded = query.replace(" ", "_").replace("/", "slash").replace(".", "dot")
+            val path = encoded.map { it.toString() }.joinToString("/")
+            val resp = client.newCall(
+                GET(
+                    "https://tagindex.hitomi.la/global/$path.json",
+                    headersBuilder().set("Referer", baseUrl).build(),
+                ),
+            ).execute()
+            if (resp.isSuccessful) {
+                val arr = org.json.JSONArray(resp.body?.string() ?: "[]")
+                if (arr.length() > 0) {
+                    val item = arr.getJSONArray(0)
+                    val name = item.getString(0).replace(" ", "%20")
+                    val namespace = item.getString(2)
+                    return when (namespace) {
+                        "female", "male" -> "tag/$namespace:$name-all.nozomi"
+                        "tag", "" -> "tag/$name-all.nozomi"
+                        else -> "$namespace/$name-all.nozomi"
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return "tag/${query.replace(" ", "%20")}-all.nozomi"
+    }
+
+    private fun withSort(rawPath: String, sortPrefix: String): String {
+        if (sortPrefix.isEmpty()) return rawPath
+        val slash = rawPath.indexOf('/')
+        return if (slash >= 0) {
+            rawPath.substring(0, slash + 1) + sortPrefix + rawPath.substring(slash + 1)
+        } else {
+            rawPath
+        }
+    }
+
+    // ======================== 按热度重排文字搜索结果 ========================
+
+    private class TitleSortCache(val key: String) {
+        val ids = ArrayList<Int>()
+        var offset = 0L
+        var eof = false
+    }
+
+    private fun fillSortedIds(
+        key: String,
+        nozomiPath: String,
+        titleIds: Set<Int>,
+        needed: Int,
+    ): TitleSortCache {
+        val cache = titleSortCache?.takeIf { it.key == key }
+            ?: TitleSortCache(key).also { titleSortCache = it }
+        synchronized(cache) {
+            val chunk = 40_000L
+            while (cache.ids.size < needed && !cache.eof) {
+                val bytes = fetchRange("$ltnUrl/$nozomiPath", cache.offset, cache.offset + chunk - 1)
+                if (bytes == null) break
+                if (bytes.isEmpty()) {
+                    cache.eof = true
+                    break
+                }
+                for (id in parseNozomiBinary(bytes)) {
+                    if (id in titleIds) cache.ids.add(id)
+                }
+                cache.offset += bytes.size
+                if (bytes.size < chunk) cache.eof = true
+            }
+        }
+        return cache
+    }
+}
+
+/**
+ * 标签中文翻译。数据来自 EhTagTranslation（CC BY-NC-SA 3.0 CN），
+ * 由 Venera 整理成按 namespace 分组、约 1MB 的 JSON。
+ * 首次看详情时从 jsDelivr 拉取并常驻内存；失败则保持英文原文。
+ */
+private object Translations {
+    private const val URL_CN = "https://cdn.jsdelivr.net/gh/venera-app/venera@master/assets/tags.json"
+    private const val URL_CN_ALT = "https://fastly.jsdelivr.net/gh/venera-app/venera@master/assets/tags.json"
+    private const val URL_TW = "https://cdn.jsdelivr.net/gh/venera-app/venera@master/assets/tags_tw.json"
+    private const val URL_TW_ALT = "https://fastly.jsdelivr.net/gh/venera-app/venera@master/assets/tags_tw.json"
+
+    @Volatile
+    private var data: Map<String, Map<String, String>>? = null
+
+    @Volatile
+    private var lastAttempt = 0L
+
+    val isReady: Boolean get() = data != null
+
+    private val traditional: Boolean by lazy {
+        val locale = Locale.getDefault()
+        locale.language == "zh" &&
+            (locale.country == "TW" || locale.country == "HK" || locale.country == "MO")
+    }
+
+    fun ensureLoaded(client: OkHttpClient, headers: Headers) {
+        if (data != null) return
+        synchronized(this) {
+            if (data != null) return
+            val now = System.currentTimeMillis()
+            if (now - lastAttempt < 5 * 60_000L) return
+            lastAttempt = now
+
+            val urls = if (traditional) {
+                listOf(URL_TW, URL_TW_ALT)
+            } else {
+                listOf(URL_CN, URL_CN_ALT)
+            }
+            for (url in urls) {
+                try {
+                    val resp = client.newCall(GET(url, headers)).execute()
+                    if (!resp.isSuccessful) continue
+                    val text = resp.body?.string() ?: continue
+                    data = parse(text)
+                    return
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun parse(text: String): Map<String, Map<String, String>> {
+        val root = JSONObject(text)
+        val out = HashMap<String, Map<String, String>>()
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val namespace = keys.next()
+            if (namespace == "rows") continue
+            val obj = root.optJSONObject(namespace) ?: continue
+            val inner = HashMap<String, String>(obj.length())
+            val entries = obj.keys()
+            while (entries.hasNext()) {
+                val name = entries.next()
+                inner[name.lowercase(Locale.ROOT)] = obj.optString(name)
+            }
+            out[namespace] = inner
+        }
+        return out
+    }
+
+    fun translate(raw: String): String {
+        val map = data ?: return raw
+        val decoded = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw).trim()
+        val namespace = if (decoded.contains(':')) {
+            decoded.substringBefore(':').lowercase(Locale.ROOT)
+        } else {
+            null
+        }
+        val name = (if (namespace != null) decoded.substringAfter(':') else decoded)
+            .lowercase(Locale.ROOT)
+            .trim()
+
+        val table = when (namespace) {
+            "female" -> map["female"]
+            "male" -> map["male"]
+            "series", "parody" -> map["parody"]
+            "character" -> map["character"]
+            "artist" -> map["artist"]
+            "group" -> map["group"]
+            "language" -> map["language"]
+            "type" -> map["reclass"]
+            else -> null
+        }
+        table?.get(name)?.let { return it }
+
+        for (key in listOf("mixed", "other", "female", "male", "language", "parody", "character")) {
+            map[key]?.get(name)?.let { return it }
+        }
+        return decoded
+    }
+}
