@@ -121,6 +121,20 @@ class Hitomi : HttpSource() {
 
         if (query.isNotBlank()) {
             val q = query.trim().lowercase(Locale.ROOT).replace('_', ' ')
+
+            // 详情页的标签显示成中文，点标签时把中文反向映射回英文 tag，
+            // 并用 -all 搜索，这样能拿到不同语言的作品。
+            if (!q.contains(':')) {
+                if (!Translations.isReady && q.any { it in '一'..'鿿' }) {
+                    Translations.ensureLoaded(client, headers)
+                }
+                val reverse = Translations.toEnglish(q)
+                if (reverse != null) {
+                    val tag = reverse.tag.replace(" ", "%20")
+                    return nozomiRequest("${reverse.area}/$sortPrefix$tag-all.nozomi", page)
+                }
+            }
+
             when {
                 q.startsWith("female:") || q.startsWith("male:") -> {
                     return nozomiRequest("tag/$sortPrefix${q.replace(" ", "%20")}-$lang.nozomi", page)
@@ -732,13 +746,18 @@ class Hitomi : HttpSource() {
  * 首次看详情时从 jsDelivr 拉取并常驻内存；失败则保持英文原文。
  */
 private object Translations {
-    private const val URL_CN = "https://cdn.jsdelivr.net/gh/venera-app/venera@master/assets/tags.json"
-    private const val URL_CN_ALT = "https://fastly.jsdelivr.net/gh/venera-app/venera@master/assets/tags.json"
-    private const val URL_TW = "https://cdn.jsdelivr.net/gh/venera-app/venera@master/assets/tags_tw.json"
-    private const val URL_TW_ALT = "https://fastly.jsdelivr.net/gh/venera-app/venera@master/assets/tags_tw.json"
+    private const val URL_CN = "https://raw.githubusercontent.com/venera-app/venera/master/assets/tags.json"
+    private const val URL_CN_ALT = "https://cdn.jsdelivr.net/gh/venera-app/venera@master/assets/tags.json"
+    private const val URL_TW = "https://raw.githubusercontent.com/venera-app/venera/master/assets/tags_tw.json"
+    private const val URL_TW_ALT = "https://cdn.jsdelivr.net/gh/venera-app/venera@master/assets/tags_tw.json"
 
     @Volatile
     private var data: Map<String, Map<String, String>>? = null
+
+    @Volatile
+    private var reverseMap: Map<String, ReverseTag> = emptyMap()
+
+    data class ReverseTag(val namespace: String, val area: String, val tag: String)
 
     @Volatile
     private var lastAttempt = 0L
@@ -780,6 +799,17 @@ private object Translations {
     private fun parse(text: String): Map<String, Map<String, String>> {
         val root = JSONObject(text)
         val out = HashMap<String, Map<String, String>>()
+        val reverse = HashMap<String, ReverseTag>()
+        val priority = mapOf(
+            "female" to 0,
+            "male" to 1,
+            "mixed" to 2,
+            "other" to 3,
+            "parody" to 4,
+            "character" to 5,
+            "artist" to 6,
+            "group" to 7,
+        )
         val keys = root.keys()
         while (keys.hasNext()) {
             val namespace = keys.next()
@@ -789,12 +819,36 @@ private object Translations {
             val entries = obj.keys()
             while (entries.hasNext()) {
                 val name = entries.next()
-                inner[name.lowercase(Locale.ROOT)] = obj.optString(name)
+                val english = name.lowercase(Locale.ROOT).trim()
+                val chinese = obj.optString(name).trim()
+                inner[english] = chinese
+                if (chinese.isEmpty() || chinese.equals(english, ignoreCase = true)) continue
+
+                val reversed = when (namespace) {
+                    "female" -> ReverseTag(namespace, "tag", "female:$english")
+                    "male" -> ReverseTag(namespace, "tag", "male:$english")
+                    "mixed", "other" -> ReverseTag(namespace, "tag", english)
+                    "parody" -> ReverseTag(namespace, "series", english)
+                    "character" -> ReverseTag(namespace, "character", english)
+                    "artist" -> ReverseTag(namespace, "artist", english)
+                    "group" -> ReverseTag(namespace, "group", english)
+                    else -> null
+                } ?: continue
+
+                val existing = reverse[chinese]
+                if (existing == null ||
+                    (priority[namespace] ?: 99) < (priority[existing.namespace] ?: 99)
+                ) {
+                    reverse[chinese] = reversed
+                }
             }
             out[namespace] = inner
         }
+        reverseMap = reverse
         return out
     }
+
+    fun toEnglish(name: String): ReverseTag? = reverseMap[name.trim()]
 
     fun translate(raw: String): String {
         val map = data ?: return raw
