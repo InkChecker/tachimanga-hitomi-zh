@@ -23,6 +23,7 @@ import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class Hitomi : HttpSource() {
 
@@ -44,6 +45,25 @@ class Hitomi : HttpSource() {
 
     @Volatile
     private var popularCache: PopularCache? = null
+
+    @Volatile
+    private var galleriesIndexVersion: String? = null
+
+    @Volatile
+    private var galleriesIndexFetchedAt = 0L
+
+    @Volatile
+    private var lastTitleQuery: String? = null
+
+    @Volatile
+    private var lastTitleIds: List<Int>? = null
+
+    @Volatile
+    private var lastTitleAt = 0L
+
+    private val scanClient by lazy {
+        client.newBuilder().callTimeout(6, TimeUnit.SECONDS).build()
+    }
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .add("Referer", baseUrl)
@@ -114,14 +134,39 @@ class Hitomi : HttpSource() {
                     val allIds = titleSearch(q)
                     if (allIds != null) {
                         if (sortIndex in 2..5) {
-                            val nozomiPath = when (sortIndex) {
-                                2 -> "popular/today-all.nozomi"
-                                3 -> "popular/week-all.nozomi"
-                                4 -> "popular/month-all.nozomi"
-                                else -> "popular/year-all.nozomi"
+                            val period = when (sortIndex) {
+                                2 -> "today"
+                                3 -> "week"
+                                4 -> "month"
+                                else -> "year"
                             }
-                            val cache = getPopularCache(nozomiPath)
-                            val matches = fillSortedIds(cache, allIds.toHashSet(), start + pageSize + 1)
+                            val titleIds = allIds.toHashSet()
+                            val target = minOf(start + pageSize + 1, allIds.size)
+                            val deadline = System.currentTimeMillis() + 4_000
+
+                            val popLang = popularLang(lang, q)
+                            var cache = getPopularCache("popular/$period-$popLang.nozomi")
+                            var matches = fillSortedIds(cache, titleIds, target, deadline)
+                            var sortedOk = matches.size >= target || cache.eof
+
+                            if (!sortedOk && popLang != "all" && System.currentTimeMillis() < deadline) {
+                                val allCache = getPopularCache("popular/$period-all.nozomi")
+                                val allMatches = fillSortedIds(allCache, titleIds, target, deadline)
+                                if (allMatches.size > matches.size) {
+                                    cache = allCache
+                                    matches = allMatches
+                                }
+                                sortedOk = matches.size >= target || cache.eof
+                            }
+
+                            // 扫不动或结果残缺时退回默认排序，别让整个请求超时
+                            if (!sortedOk) {
+                                return idsPage(
+                                    allIds.drop(start).take(pageSize),
+                                    allIds.size > start + pageSize,
+                                )
+                            }
+
                             return idsPage(
                                 matches.drop(start).take(pageSize),
                                 matches.size > start + pageSize || !cache.eof,
@@ -445,14 +490,23 @@ class Hitomi : HttpSource() {
     // ======================== 文字搜索的 B 树 ========================
 
     private fun titleSearch(query: String): List<Int>? {
+        val now = System.currentTimeMillis()
+        val cached = lastTitleIds
+        if (lastTitleQuery == query && cached != null && now - lastTitleAt < 5 * 60_000L) {
+            return cached
+        }
+
         try {
             val words = query.trim().lowercase(Locale.ROOT).split("\\s+".toRegex()).filter { it.isNotEmpty() }
             if (words.isEmpty()) return null
 
-            val ts = System.currentTimeMillis()
-            val version = client.newCall(
-                GET("$ltnUrl/galleriesindex/version?_=$ts", headersBuilder().build()),
-            ).execute().body?.string()?.trim() ?: return null
+            val version = galleriesIndexVersion?.takeIf { now - galleriesIndexFetchedAt < 10 * 60_000L }
+                ?: client.newCall(
+                    GET("$ltnUrl/galleriesindex/version?_=$now", headersBuilder().build()),
+                ).execute().body?.string()?.trim()?.also {
+                    galleriesIndexVersion = it
+                    galleriesIndexFetchedAt = now
+                } ?: return null
 
             val indexUrl = "$ltnUrl/galleriesindex/galleries.$version.index"
             val dataUrl = "$ltnUrl/galleriesindex/galleries.$version.data"
@@ -470,7 +524,11 @@ class Hitomi : HttpSource() {
                 resultSet.retainAll(fetchAllIds(dataUrl, dataRef.first, dataRef.second).toHashSet())
             }
 
-            return firstIds.filter { it in resultSet }
+            val result = firstIds.filter { it in resultSet }
+            lastTitleQuery = query
+            lastTitleIds = result
+            lastTitleAt = now
+            return result
         } catch (_: Exception) {
         }
         return null
@@ -537,8 +595,28 @@ class Hitomi : HttpSource() {
         return a.size - b.size
     }
 
-    private fun fetchRange(url: String, start: Long, end: Long): ByteArray? {
-        val resp = client.newCall(
+    private fun popularLang(filterLang: String, query: String): String {
+        if (filterLang != "all") return filterLang
+        var hasKana = false
+        var hasHan = false
+        for (ch in query) {
+            when {
+                ch in '぀'..'ヿ' -> hasKana = true
+                ch in '一'..'鿿' -> hasHan = true
+            }
+        }
+        return when {
+            hasKana -> "japanese"
+            hasHan -> "chinese"
+            else -> "english"
+        }
+    }
+
+    private fun fetchRange(url: String, start: Long, end: Long): ByteArray? =
+        fetchRange(client, url, start, end)
+
+    private fun fetchRange(httpClient: OkHttpClient, url: String, start: Long, end: Long): ByteArray? {
+        val resp = httpClient.newCall(
             GET(url, headersBuilder().add("Range", "bytes=$start-$end").build()),
         ).execute()
         return if (resp.isSuccessful || resp.code == 206) resp.body?.bytes() else null
@@ -617,6 +695,7 @@ class Hitomi : HttpSource() {
         cache: PopularCache,
         titleIds: Set<Int>,
         needed: Int,
+        deadline: Long,
     ): List<Int> {
         synchronized(cache) {
             val chunk = 2L * 1024 * 1024
@@ -626,10 +705,15 @@ class Hitomi : HttpSource() {
                     val id = cache.data[i]
                     if (id in titleIds) matches.add(id)
                 }
-                if (matches.size >= needed || cache.eof) return matches
+                if (matches.size >= needed || cache.eof || System.currentTimeMillis() >= deadline) {
+                    return matches
+                }
 
-                val bytes = fetchRange("$ltnUrl/${cache.path}", cache.offset, cache.offset + chunk - 1)
-                    ?: return matches
+                val bytes = try {
+                    fetchRange(scanClient, "$ltnUrl/${cache.path}", cache.offset, cache.offset + chunk - 1)
+                } catch (_: Exception) {
+                    null
+                } ?: return matches
                 if (bytes.isEmpty()) {
                     cache.eof = true
                     return matches
