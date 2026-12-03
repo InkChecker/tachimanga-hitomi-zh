@@ -43,7 +43,7 @@ class Hitomi : HttpSource() {
     private var pendingHasNext: Boolean? = null
 
     @Volatile
-    private var titleSortCache: TitleSortCache? = null
+    private var popularCache: PopularCache? = null
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .add("Referer", baseUrl)
@@ -120,15 +120,11 @@ class Hitomi : HttpSource() {
                                 4 -> "popular/month-all.nozomi"
                                 else -> "popular/year-all.nozomi"
                             }
-                            val cache = fillSortedIds(
-                                "$q|$sortIndex",
-                                nozomiPath,
-                                allIds.toHashSet(),
-                                start + pageSize + 1,
-                            )
+                            val cache = getPopularCache(nozomiPath)
+                            val matches = fillSortedIds(cache, allIds.toHashSet(), start + pageSize + 1)
                             return idsPage(
-                                cache.ids.drop(start).take(pageSize),
-                                cache.ids.size > start + pageSize || !cache.eof,
+                                matches.drop(start).take(pageSize),
+                                matches.size > start + pageSize || !cache.eof,
                             )
                         }
                         return idsPage(
@@ -588,37 +584,61 @@ class Hitomi : HttpSource() {
 
     // ======================== 按热度重排文字搜索结果 ========================
 
-    private class TitleSortCache(val key: String) {
-        val ids = ArrayList<Int>()
+    private class PopularCache(val path: String) {
+        var data = IntArray(4096)
+        var size = 0
         var offset = 0L
+
+        @Volatile
         var eof = false
+
+        fun addNozomi(bytes: ByteArray) {
+            val count = bytes.size / 4
+            if (size + count > data.size) {
+                var capacity = data.size
+                while (capacity < size + count) capacity *= 2
+                data = data.copyOf(capacity)
+            }
+            val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+            while (buffer.remaining() >= 4) data[size++] = buffer.int
+        }
     }
 
+    private fun getPopularCache(path: String): PopularCache =
+        popularCache?.takeIf { it.path == path }
+            ?: PopularCache(path).also { popularCache = it }
+
+    /**
+     * 从热门 nozomi 的头部开始扫，直到凑够 [needed] 个标题匹配。
+     * 每次读 2MB（约 52 万个 ID），最多 3 次就能扫完 5MB 的年榜；
+     * 已下载的部分会留在 [PopularCache] 里，换关键词时不用重下。
+     */
     private fun fillSortedIds(
-        key: String,
-        nozomiPath: String,
+        cache: PopularCache,
         titleIds: Set<Int>,
         needed: Int,
-    ): TitleSortCache {
-        val cache = titleSortCache?.takeIf { it.key == key }
-            ?: TitleSortCache(key).also { titleSortCache = it }
+    ): List<Int> {
         synchronized(cache) {
-            val chunk = 40_000L
-            while (cache.ids.size < needed && !cache.eof) {
-                val bytes = fetchRange("$ltnUrl/$nozomiPath", cache.offset, cache.offset + chunk - 1)
-                if (bytes == null) break
+            val chunk = 2L * 1024 * 1024
+            while (true) {
+                val matches = ArrayList<Int>()
+                for (i in 0 until cache.size) {
+                    val id = cache.data[i]
+                    if (id in titleIds) matches.add(id)
+                }
+                if (matches.size >= needed || cache.eof) return matches
+
+                val bytes = fetchRange("$ltnUrl/${cache.path}", cache.offset, cache.offset + chunk - 1)
+                    ?: return matches
                 if (bytes.isEmpty()) {
                     cache.eof = true
-                    break
+                    return matches
                 }
-                for (id in parseNozomiBinary(bytes)) {
-                    if (id in titleIds) cache.ids.add(id)
-                }
+                cache.addNozomi(bytes)
                 cache.offset += bytes.size
                 if (bytes.size < chunk) cache.eof = true
             }
         }
-        return cache
     }
 }
 
