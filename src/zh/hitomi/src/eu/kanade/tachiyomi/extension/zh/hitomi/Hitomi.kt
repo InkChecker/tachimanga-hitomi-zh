@@ -172,43 +172,39 @@ class Hitomi : HttpSource(), ConfigurableSource {
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        // 按禁漫天堂扩展的写法：只用 EditTextPreference + setDefaultValue，
-        // 不手动设 text，也不用 ListPreference（部分客户端会直接 500）。
-        runCatching {
-            val context = screen.context
-            val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-            prefsRef = prefs
+        // 和禁漫天堂一样：只用 EditTextPreference + setDefaultValue。
+        // 设置构建阶段不调用 PreferenceManager，避免它抛异常导致“无偏好”。
+        val context = screen.context
+        val prefs = runCatching {
+            PreferenceManager.getDefaultSharedPreferences(context)
+        }.getOrNull()
+        prefsRef = prefs
 
-            EditTextPreference(context).apply {
-                key = BLOCK_KEY
-                title = "屏蔽标签"
-                dialogTitle = "屏蔽标签"
-                summary = prefs.getString(BLOCK_KEY, "").orEmpty().ifBlank { "未设置" }
-                setDefaultValue("")
-                setOnPreferenceChangeListener { pref, newValue ->
-                    val value = newValue as String
-                    memoryBlocklist = value
-                    prefs.edit().putString(BLOCK_KEY, value).apply()
-                    (pref as EditTextPreference).summary = value.ifBlank { "未设置" }
-                    true
-                }
-            }.let(screen::addPreference)
+        EditTextPreference(context).apply {
+            key = BLOCK_KEY
+            title = "屏蔽标签"
+            summary = "多个用逗号分隔，例如 female:small breasts, male:sole male"
+            setDefaultValue("")
+            setOnPreferenceChangeListener { _, newValue ->
+                val value = newValue as String
+                memoryBlocklist = value
+                prefs?.edit()?.putString(BLOCK_KEY, value)?.apply()
+                true
+            }
+        }.let(screen::addPreference)
 
-            EditTextPreference(context).apply {
-                key = SORT_KEY
-                title = "默认排序（0-5）"
-                dialogTitle = "默认排序"
-                summary = "当前：${prefs.getString(SORT_KEY, "0")}"
-                setDefaultValue("0")
-                setOnPreferenceChangeListener { pref, newValue ->
-                    val index = (newValue as String).trim().toIntOrNull()?.coerceIn(0, 5) ?: 0
-                    memorySort = index
-                    prefs.edit().putString(SORT_KEY, index.toString()).apply()
-                    (pref as EditTextPreference).summary = "当前：$index"
-                    true
-                }
-            }.let(screen::addPreference)
-        }
+        EditTextPreference(context).apply {
+            key = SORT_KEY
+            title = "默认排序（0-5）"
+            summary = "0 日期添加，1 日期发布，2 今日热门，3 本周热门，4 本月热门，5 本年热门"
+            setDefaultValue("0")
+            setOnPreferenceChangeListener { _, newValue ->
+                val index = (newValue as String).trim().toIntOrNull()?.coerceIn(0, 5) ?: 0
+                memorySort = index
+                prefs?.edit()?.putString(SORT_KEY, index.toString())?.apply()
+                true
+            }
+        }.let(screen::addPreference)
     }
 
     // ======================== 搜索 ========================
