@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.extension.zh.hitomi
 
 import android.content.SharedPreferences
 import androidx.preference.EditTextPreference
+import androidx.preference.ListPreference
 import androidx.preference.PreferenceManager
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.network.GET
@@ -145,9 +146,30 @@ class Hitomi : HttpSource(), ConfigurableSource {
 
     companion object {
         private const val BLOCK_KEY = "blocked_tags"
+        private const val SORT_KEY = "default_sort"
 
         @Volatile
         private var prefsRef: SharedPreferences? = null
+
+        @Volatile
+        private var memoryBlocklist = ""
+
+        @Volatile
+        private var memorySort = 0
+    }
+
+    private fun appPrefs(): SharedPreferences? {
+        var prefs = prefsRef
+        if (prefs == null) {
+            prefs = runCatching {
+                val app = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentApplication")
+                    .invoke(null) as? android.content.Context
+                app?.let { PreferenceManager.getDefaultSharedPreferences(it) }
+            }.getOrNull()
+            prefsRef = prefs
+        }
+        return prefs
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
@@ -170,20 +192,25 @@ class Hitomi : HttpSource(), ConfigurableSource {
             }
         }
         screen.addPreference(edit)
-    }
 
-    private fun settingsBlocklist(): String {
-        var prefs = prefsRef
-        if (prefs == null) {
-            prefs = runCatching {
-                val app = Class.forName("android.app.ActivityThread")
-                    .getMethod("currentApplication")
-                    .invoke(null) as? android.content.Context
-                app?.let { PreferenceManager.getDefaultSharedPreferences(it) }
-            }.getOrNull()
-            prefsRef = prefs
+        val sortEntries = arrayOf("日期添加", "日期发布", "今日热门", "本周热门", "本月热门", "本年热门")
+        val sort = ListPreference(context).apply {
+            key = SORT_KEY
+            title = "默认排序"
+            entries = sortEntries
+            entryValues = arrayOf("0", "1", "2", "3", "4", "5")
+            val current = prefs.getString(SORT_KEY, "0")?.toIntOrNull() ?: 0
+            value = current.toString()
+            summary = sortEntries.getOrElse(current) { sortEntries[0] }
+            setOnPreferenceChangeListener { _, newValue ->
+                val index = (newValue as String).toIntOrNull() ?: 0
+                prefs.edit().putString(SORT_KEY, index.toString()).apply()
+                memorySort = index
+                summary = sortEntries.getOrElse(index) { sortEntries[0] }
+                true
+            }
         }
-        return prefs?.getString(BLOCK_KEY, "").orEmpty()
+        screen.addPreference(sort)
     }
 
     // ======================== 搜索 ========================
@@ -207,7 +234,14 @@ class Hitomi : HttpSource(), ConfigurableSource {
             else -> "all"
         }
 
-        val sortIndex = sortFilter?.state?.index ?: 0
+        val filterSort = sortFilter?.state?.index ?: 0
+        val sortPrefs = appPrefs()
+        if (filterSort != 0) {
+            memorySort = filterSort
+            sortPrefs?.edit()?.putString(SORT_KEY, filterSort.toString())?.apply()
+        }
+        val configuredSort = sortPrefs?.getString(SORT_KEY, null)?.toIntOrNull() ?: memorySort
+        val sortIndex = if (filterSort != 0) filterSort else configuredSort
         val sortPrefix = when (sortIndex) {
             1 -> "date/published/"
             2 -> "popular/today/"
@@ -233,8 +267,18 @@ class Hitomi : HttpSource(), ConfigurableSource {
             val normalized = normalizeChips(query)
             val terms = parseTerms(normalized)
             val filterBlock = filters.filterIsInstance<BlockFilter>().firstOrNull()?.state.orEmpty()
-            val combinedBlock = listOf(filterBlock, settingsBlocklist())
+            val blockPrefs = appPrefs()
+            val storedBlock = blockPrefs?.let {
+                if (it.contains(BLOCK_KEY)) it.getString(BLOCK_KEY, "") else null
+            }
+            val persistentBlock = storedBlock ?: memoryBlocklist
+            if (filterBlock.isNotBlank()) {
+                memoryBlocklist = filterBlock
+                blockPrefs?.edit()?.putString(BLOCK_KEY, filterBlock)?.apply()
+            }
+            val combinedBlock = listOf(persistentBlock, filterBlock)
                 .filter { it.isNotBlank() }
+                .distinct()
                 .joinToString(",")
             val blockTerms = parseBlockTerms(combinedBlock)
             val positives = terms.filter { !it.negative }
