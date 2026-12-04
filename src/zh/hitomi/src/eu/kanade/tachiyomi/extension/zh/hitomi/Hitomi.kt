@@ -121,6 +121,9 @@ class Hitomi : HttpSource() {
     // ======================== 搜索 ========================
 
     override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
+        pendingIds = null
+        pendingHasNext = null
+
         val langFilter = filters.filterIsInstance<LanguageFilter>().firstOrNull()
         val sortFilter = filters.filterIsInstance<SortFilter>().firstOrNull()
         val typeFilter = filters.filterIsInstance<TypeFilter>().firstOrNull()
@@ -539,6 +542,9 @@ class Hitomi : HttpSource() {
     private val chipPrefixes = listOf(
         "female:", "male:", "tag:", "series:", "character:", "artist:", "group:", "type:",
     )
+    private val namespaces = setOf(
+        "female", "male", "tag", "series", "character", "artist", "group", "type",
+    )
 
     private fun extractChipTag(query: String): String? {
         val normalized = query.replace("%20", " ").replace('+', ' ')
@@ -546,9 +552,49 @@ class Hitomi : HttpSource() {
         return inner.takeIf { text -> chipPrefixes.any { text.startsWith(it) } }
     }
 
+    private fun splitTerms(raw: String): List<String> {
+        val tokens = raw.trim().split(whitespace).filter { it.isNotBlank() }
+        val terms = mutableListOf<String>()
+        val builder = StringBuilder()
+        var joining = false
+
+        fun flush() {
+            if (builder.isNotEmpty()) {
+                terms.add(builder.toString())
+                builder.clear()
+            }
+            joining = false
+        }
+
+        for (token in tokens) {
+            val body = token.removePrefix("-")
+            val namespace = if (body.contains(':')) {
+                body.substringBefore(':').lowercase(Locale.ROOT)
+            } else {
+                ""
+            }
+            val namespaced = body.contains(':') && namespace in namespaces
+
+            if (namespaced) {
+                flush()
+                builder.append(token)
+                joining = true
+            } else if (token.startsWith("-")) {
+                flush()
+                terms.add(token)
+            } else if (joining) {
+                builder.append(' ').append(token)
+            } else {
+                terms.add(token)
+            }
+        }
+        flush()
+        return terms
+    }
+
     private fun parseTerms(raw: String): List<SearchTerm> {
         if (raw.isBlank()) return emptyList()
-        return raw.trim().split(whitespace).filter { it.isNotBlank() }.map { token ->
+        return splitTerms(raw).filter { it.isNotBlank() }.map { token ->
             var value = token.trim()
             val negative = value.startsWith("-")
             if (negative) value = value.removePrefix("-")
@@ -778,6 +824,7 @@ class Hitomi : HttpSource() {
     }
 
     private fun nozomiParse(response: Response): MangasPage {
+        if (!response.isSuccessful) return MangasPage(emptyList(), false)
         val ids = parseNozomiBinary(response.body!!.bytes())
         return idsToMangasPage(ids, ids.size == pageSize)
     }
