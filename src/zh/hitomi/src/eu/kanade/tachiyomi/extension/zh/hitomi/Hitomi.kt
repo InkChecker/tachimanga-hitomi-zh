@@ -78,7 +78,23 @@ class Hitomi : HttpSource() {
             .build()
     }
 
+    private val streamClient by lazy {
+        client.newBuilder()
+            .callTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
+
     private val termCache = HashMap<String, List<Int>>()
+
+    @Volatile
+    private var streamCache: StreamCache? = null
+
+    private class StreamCache(val key: String, val path: String) {
+        val ids = ArrayList<Int>()
+        var offset = 0L
+        var eof = false
+    }
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .add("Referer", baseUrl)
@@ -156,6 +172,12 @@ class Hitomi : HttpSource() {
             }
 
             if (positives.size > 1 || negatives.isNotEmpty()) {
+                if (positives.size == 2 && negatives.isEmpty() &&
+                    positives.all { it.area != "title" }
+                ) {
+                    streamTwoTagSearch(page, positives[0], positives[1], lang, sortPrefix)
+                        ?.let { return it }
+                }
                 return complexSearch(page, positives, negatives, lang, sortPrefix)
             }
 
@@ -598,6 +620,90 @@ class Hitomi : HttpSource() {
             termCache[key] = ids
         }
         return ids
+    }
+
+    private fun termSize(term: SearchTerm, lang: String): Long? {
+        val path = tagPath(term, "", lang)
+        val request = Request.Builder()
+            .url("$ltnUrl/$path")
+            .head()
+            .headers(headersBuilder().build())
+            .build()
+        return try {
+            termClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                response.header("Content-Length")?.toLongOrNull()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 两个标签求交集时，下载小的那个当过滤集合，按 128KB 流式读大的那个，
+     * 凑够当前页就停。loli(803KB) + pregnant(243KB) 通常只读 243KB + 128KB。
+     */
+    private fun streamTwoTagSearch(
+        page: Int,
+        first: SearchTerm,
+        second: SearchTerm,
+        lang: String,
+        sortPrefix: String,
+    ): Request? {
+        val firstSize = termSize(first, lang) ?: return null
+        val secondSize = termSize(second, lang) ?: return null
+
+        val streamTerm: SearchTerm
+        val memberTerm: SearchTerm
+        if (firstSize >= secondSize) {
+            streamTerm = first
+            memberTerm = second
+        } else {
+            streamTerm = second
+            memberTerm = first
+        }
+
+        val members = fetchTermIds(memberTerm, lang, "").toHashSet()
+        if (members.isEmpty()) return null
+
+        val key = buildString {
+            append(lang).append('|').append(sortPrefix).append('|')
+            append(first.area).append(':').append(first.value).append('|')
+            append(second.area).append(':').append(second.value)
+        }
+        val path = tagPath(
+            streamTerm,
+            if (streamTerm.area == first.area && streamTerm.value == first.value) sortPrefix else "",
+            lang,
+        )
+        val cache = streamCache?.takeIf { it.key == key && it.path == path }
+            ?: StreamCache(key, path).also { streamCache = it }
+
+        synchronized(cache) {
+            val needed = (page - 1) * pageSize + pageSize + 1
+            val chunk = 128L * 1024
+            while (cache.ids.size < needed && !cache.eof) {
+                val bytes = try {
+                    fetchRange(streamClient, "$ltnUrl/${cache.path}", cache.offset, cache.offset + chunk - 1)
+                } catch (_: Exception) {
+                    null
+                } ?: break
+                if (bytes.isEmpty()) {
+                    cache.eof = true
+                    break
+                }
+                for (id in parseNozomiBinary(bytes)) {
+                    if (id in members) cache.ids.add(id)
+                }
+                cache.offset += bytes.size
+                if (bytes.size < chunk) cache.eof = true
+            }
+        }
+
+        val start = (page - 1) * pageSize
+        pendingIds = cache.ids.drop(start).take(pageSize)
+        pendingHasNext = cache.ids.size > start + pageSize || !cache.eof
+        return GET("$ltnUrl/index-all.nozomi", headersBuilder().add("Range", "bytes=0-3").build())
     }
 
     private fun complexSearch(
