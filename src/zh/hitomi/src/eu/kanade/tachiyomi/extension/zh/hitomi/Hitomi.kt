@@ -172,46 +172,42 @@ class Hitomi : HttpSource(), ConfigurableSource {
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        // 某些客户端（如 Tachimanga）的扩展设置宿主缺少 AppCompat 主题/资源，
-        // ListPreference 等控件可能直接抛异常导致 500；这里全部用纯文本项并兜底。
+        // 按禁漫天堂扩展的写法：只用 EditTextPreference + setDefaultValue，
+        // 不手动设 text，也不用 ListPreference（部分客户端会直接 500）。
         runCatching {
             val context = screen.context
             val prefs = PreferenceManager.getDefaultSharedPreferences(context)
             prefsRef = prefs
 
-            val block = EditTextPreference(context).apply {
+            EditTextPreference(context).apply {
                 key = BLOCK_KEY
                 title = "屏蔽标签"
                 dialogTitle = "屏蔽标签"
-                dialogMessage = "搜索时自动排除，不会显示在搜索栏。多个用逗号分隔，例如：female:small breasts, male:sole male"
                 summary = prefs.getString(BLOCK_KEY, "").orEmpty().ifBlank { "未设置" }
-                text = prefs.getString(BLOCK_KEY, "").orEmpty()
-                setOnPreferenceChangeListener { _, newValue ->
+                setDefaultValue("")
+                setOnPreferenceChangeListener { pref, newValue ->
                     val value = newValue as String
+                    memoryBlocklist = value
                     prefs.edit().putString(BLOCK_KEY, value).apply()
-                    summary = value.ifBlank { "未设置" }
+                    (pref as EditTextPreference).summary = value.ifBlank { "未设置" }
                     true
                 }
-            }
-            screen.addPreference(block)
+            }.let(screen::addPreference)
 
-            val sort = EditTextPreference(context).apply {
+            EditTextPreference(context).apply {
                 key = SORT_KEY
                 title = "默认排序（0-5）"
                 dialogTitle = "默认排序"
-                dialogMessage = "0 日期添加，1 日期发布，2 今日热门，3 本周热门，4 本月热门，5 本年热门"
-                val current = prefs.getString(SORT_KEY, "0") ?: "0"
-                text = current
-                summary = "当前：$current"
-                setOnPreferenceChangeListener { _, newValue ->
+                summary = "当前：${prefs.getString(SORT_KEY, "0")}"
+                setDefaultValue("0")
+                setOnPreferenceChangeListener { pref, newValue ->
                     val index = (newValue as String).trim().toIntOrNull()?.coerceIn(0, 5) ?: 0
-                    prefs.edit().putString(SORT_KEY, index.toString()).apply()
                     memorySort = index
-                    summary = "当前：$index"
+                    prefs.edit().putString(SORT_KEY, index.toString()).apply()
+                    (pref as EditTextPreference).summary = "当前：$index"
                     true
                 }
-            }
-            screen.addPreference(sort)
+            }.let(screen::addPreference)
         }
     }
 
