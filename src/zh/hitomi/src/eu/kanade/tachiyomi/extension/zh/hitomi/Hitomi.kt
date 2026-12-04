@@ -23,6 +23,7 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
@@ -69,6 +70,15 @@ class Hitomi : HttpSource() {
     private val scanClient by lazy {
         client.newBuilder().callTimeout(6, TimeUnit.SECONDS).build()
     }
+
+    private val termClient by lazy {
+        client.newBuilder()
+            .callTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val termCache = HashMap<String, List<Int>>()
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .add("Referer", baseUrl)
@@ -574,11 +584,20 @@ class Hitomi : HttpSource() {
             return titleSearch(term.value) ?: emptyList()
         }
         val path = tagPath(term, sortPrefix, lang)
-        val response = client.newCall(
+        val key = "$lang|$sortPrefix|$path"
+        synchronized(termCache) {
+            termCache[key]?.let { return it }
+        }
+        val response = termClient.newCall(
             GET("$ltnUrl/$path", headersBuilder().build()),
         ).execute()
         if (!response.isSuccessful && response.code != 206) return emptyList()
-        return parseNozomiBinary(response.body?.bytes() ?: ByteArray(0))
+        val ids = parseNozomiBinary(response.body?.bytes() ?: ByteArray(0))
+        synchronized(termCache) {
+            if (termCache.size >= 8) termCache.clear()
+            termCache[key] = ids
+        }
+        return ids
     }
 
     private fun complexSearch(
@@ -596,16 +615,34 @@ class Hitomi : HttpSource() {
         }
         val cached = multiSearchCache?.takeIf { it.first == key }?.second
         val ids = cached ?: run {
-            val first = positives.first()
-            val basePrefix = if (first.area != "title") sortPrefix else ""
-            var result = fetchTermIds(first, lang, basePrefix)
-            for (term in positives.drop(1)) {
-                val set = fetchTermIds(term, lang, "").toHashSet()
-                result = result.filter { it in set }
+            val basePrefix = if (positives.first().area != "title") sortPrefix else ""
+            val pool = Executors.newFixedThreadPool(
+                minOf(positives.size + negatives.size, 4).coerceAtLeast(1),
+            )
+            val futures = mutableListOf<java.util.concurrent.Future<List<Int>>>()
+            positives.forEachIndexed { index, term ->
+                futures.add(
+                    pool.submit(
+                        Callable { fetchTermIds(term, lang, if (index == 0) basePrefix else "") },
+                    ),
+                )
             }
-            for (term in negatives) {
-                val set = fetchTermIds(term, lang, "").toHashSet()
-                result = result.filter { it !in set }
+            negatives.forEach { term ->
+                futures.add(pool.submit(Callable { fetchTermIds(term, lang, "") }))
+            }
+            val sets = futures.map { it.get() }
+            pool.shutdown()
+
+            val positiveSets = sets.take(positives.size)
+            val negativeSets = sets.drop(positives.size)
+            var result = positiveSets.first()
+            for (set in positiveSets.drop(1)) {
+                val member = set.toHashSet()
+                result = result.filter { it in member }
+            }
+            for (set in negativeSets) {
+                val member = set.toHashSet()
+                result = result.filter { it !in member }
             }
             multiSearchCache = Pair(key, result)
             result
