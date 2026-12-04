@@ -303,10 +303,17 @@ class Hitomi : HttpSource(), ConfigurableSource {
             }
 
             val term = positives.first()
-            if (term.area != "title") {
-                val path = tagPath(term, sortPrefix, lang)
+            if (term.area == "language") {
+                val path = languagePath(term.value, sortPrefix)
                 if (!tagExists(path)) return idsPage(emptyList(), false)
                 return nozomiRequest(path, page)
+            }
+            if (term.area != "title") {
+                val path = tagPath(term, sortPrefix, lang)
+                if (tagExists(path)) return nozomiRequest(path, page)
+                val fallback = tagPath(term, "", lang)
+                if (tagExists(fallback)) return nozomiRequest(fallback, page)
+                return idsPage(emptyList(), false)
             }
 
             val q = term.value
@@ -417,7 +424,9 @@ class Hitomi : HttpSource(), ConfigurableSource {
         val doc = Jsoup.parse(response.body!!.string())
         val href = doc.selectFirst("h1.lillie a")?.attr("href") ?: ""
         val id = href.substringAfterLast('-').removeSuffix(".html")
-        val entries = tagEntries(doc)
+        val blockEntries = tagEntries(doc)
+        val extraEntries = fetchGalleryJson(id)?.let { jsonEntries(it) }.orEmpty()
+        val entries = (blockEntries + extraEntries).distinctBy { it.english }
         return SManga.create().apply {
             title = doc.selectFirst("h1.lillie a")?.text() ?: "Unknown"
             url = "/galleries/$id"
@@ -461,66 +470,151 @@ class Hitomi : HttpSource(), ConfigurableSource {
         val chip: String,
     )
 
-    private fun tagEntries(doc: Document): List<TagEntry> {
-        return doc.select(".relatedtags li a").mapNotNull { el ->
-            var path = el.attr("href")
-                .removeSuffix("-all.html")
-                .removeSuffix(".html")
-                .removePrefix("/")
-            if (path.isEmpty()) return@mapNotNull null
+    private fun makeEntry(namespace: String, rawName: String): TagEntry {
+        val name = rawName.trim()
+        val english = "$namespace:$name"
+        val chinese = Translations.translate(english).trim()
+        val chip = if (chinese.isNotEmpty() &&
+            !chinese.equals(english, ignoreCase = true) &&
+            !chinese.equals(name, ignoreCase = true)
+        ) {
+            "$chinese ($english)"
+        } else {
+            english
+        }
+        return TagEntry(namespace, name, english, chip)
+    }
 
-            val namespace: String
-            val name: String
+    private fun tagEntries(doc: Document): List<TagEntry> {
+        val entries = mutableListOf<TagEntry>()
+
+        fun addHref(href: String) {
+            var path = href.removeSuffix("-all.html").removeSuffix(".html").removePrefix("/")
+            if (path.isEmpty()) return
             when {
                 path.startsWith("tag/") -> {
                     val decoded = decodeUrl(path.removePrefix("tag/"))
                     if (decoded.contains(':')) {
-                        namespace = decoded.substringBefore(':').lowercase(Locale.ROOT)
-                        name = decoded.substringAfter(':').trim()
+                        entries.add(
+                            makeEntry(
+                                decoded.substringBefore(':').lowercase(Locale.ROOT),
+                                decoded.substringAfter(':'),
+                            ),
+                        )
                     } else {
-                        namespace = "tag"
-                        name = decoded.trim()
+                        entries.add(makeEntry("tag", decoded))
                     }
                 }
-                path.startsWith("series/") -> {
-                    namespace = "series"
-                    name = decodeUrl(path.removePrefix("series/"))
-                }
-                path.startsWith("character/") -> {
-                    namespace = "character"
-                    name = decodeUrl(path.removePrefix("character/"))
-                }
-                path.startsWith("artist/") -> {
-                    namespace = "artist"
-                    name = decodeUrl(path.removePrefix("artist/"))
-                }
-                path.startsWith("group/") -> {
-                    namespace = "group"
-                    name = decodeUrl(path.removePrefix("group/"))
-                }
-                path.startsWith("type/") -> {
-                    namespace = "type"
-                    name = decodeUrl(path.removePrefix("type/"))
-                }
-                path.startsWith("language/") -> {
-                    namespace = "language"
-                    name = decodeUrl(path.removePrefix("language/"))
-                }
-                else -> return@mapNotNull null
+                path.startsWith("series/") -> entries.add(makeEntry("series", decodeUrl(path.removePrefix("series/"))))
+                path.startsWith("character/") -> entries.add(makeEntry("character", decodeUrl(path.removePrefix("character/"))))
+                path.startsWith("artist/") -> entries.add(makeEntry("artist", decodeUrl(path.removePrefix("artist/"))))
+                path.startsWith("group/") -> entries.add(makeEntry("group", decodeUrl(path.removePrefix("group/"))))
+                path.startsWith("type/") -> entries.add(makeEntry("type", decodeUrl(path.removePrefix("type/"))))
+                path.startsWith("language/") -> entries.add(makeEntry("language", decodeUrl(path.removePrefix("language/"))))
             }
+        }
 
-            val english = "$namespace:$name"
-            val chinese = Translations.translate(english).trim()
-            val chip = if (chinese.isNotEmpty() &&
-                !chinese.equals(english, ignoreCase = true) &&
-                !chinese.equals(name, ignoreCase = true)
-            ) {
-                "$chinese ($english)"
+        for (el in doc.select(".relatedtags li a")) addHref(el.attr("href"))
+
+        for (el in doc.select(".artist-list li a")) {
+            val href = el.attr("href")
+            val name = if (href.contains("/artist/")) {
+                decodeUrl(href.substringAfter("/artist/").substringBefore("-all.html").substringBefore(".html"))
             } else {
-                english
+                el.text().trim()
             }
-            TagEntry(namespace, name, english, chip)
-        }.distinctBy { it.english }
+            if (name.isNotBlank()) entries.add(makeEntry("artist", name))
+        }
+
+        for (el in doc.select(".series-list li a")) {
+            val href = el.attr("href")
+            val name = if (href.contains("/series/")) {
+                decodeUrl(href.substringAfter("/series/").substringBefore("-all.html").substringBefore(".html"))
+            } else {
+                el.text().trim()
+            }
+            if (name.isNotBlank()) entries.add(makeEntry("series", name))
+        }
+
+        for (row in doc.select("tr")) {
+            val cells = row.select("td")
+            if (cells.size < 2) continue
+            val label = cells[0].text().trim()
+            val link = cells[1].selectFirst("a") ?: continue
+            val href = link.attr("href")
+            when (label) {
+                "Series" -> {
+                    val name = decodeUrl(href.substringAfter("/series/").substringBefore("-all.html").substringBefore(".html"))
+                    if (name.isNotBlank()) entries.add(makeEntry("series", name))
+                }
+                "Type" -> {
+                    val name = decodeUrl(href.substringAfter("/type/").substringBefore("-all.html").substringBefore(".html"))
+                    if (name.isNotBlank()) entries.add(makeEntry("type", name))
+                }
+                "Language" -> {
+                    val lang = when {
+                        href.contains("/index-") -> href.substringAfter("/index-").substringBefore(".html")
+                        href.contains("/language/") -> href.substringAfter("/language/").substringBefore("-all.html").substringBefore(".html")
+                        else -> ""
+                    }
+                    if (lang.isNotBlank()) entries.add(makeEntry("language", decodeUrl(lang)))
+                }
+            }
+        }
+
+        return entries.distinctBy { it.english }
+    }
+
+    private fun fetchGalleryJson(id: String): JSONObject? {
+        if (id.isBlank()) return null
+        return try {
+            val response = client.newCall(
+                GET("$ltnUrl/galleries/$id.js", headersBuilder().build()),
+            ).execute()
+            if (!response.isSuccessful) return null
+            parseGalleryJs(response.body?.string() ?: return null)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun jsonEntries(obj: JSONObject): List<TagEntry> {
+        val entries = mutableListOf<TagEntry>()
+
+        obj.optString("type").takeIf { it.isNotBlank() }?.let { entries.add(makeEntry("type", it)) }
+        obj.optString("language").takeIf { it.isNotBlank() }?.let { entries.add(makeEntry("language", it)) }
+
+        val arrays = listOf(
+            Triple("artists", "artist", "artist"),
+            Triple("groups", "group", "group"),
+            Triple("parodys", "parody", "series"),
+            Triple("characters", "character", "character"),
+        )
+        for ((arrayKey, field, namespace) in arrays) {
+            val array = obj.optJSONArray(arrayKey) ?: continue
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+                val name = item.optString(field).trim()
+                if (name.isNotBlank()) entries.add(makeEntry(namespace, name))
+            }
+        }
+
+        val tags = obj.optJSONArray("tags")
+        if (tags != null) {
+            for (i in 0 until tags.length()) {
+                val tag = tags.optJSONObject(i) ?: continue
+                val name = tag.optString("tag").trim()
+                if (name.isBlank()) continue
+                val namespace = when {
+                    tag.optString("female") == "1" -> "female"
+                    tag.optString("male") == "1" -> "male"
+                    else -> "tag"
+                }
+                entries.add(makeEntry(namespace, name))
+            }
+        }
+
+        return entries.distinctBy { it.english }
     }
 
     private fun groupedTags(entries: List<TagEntry>): String {
@@ -665,10 +759,10 @@ class Hitomi : HttpSource(), ConfigurableSource {
     private val whitespace = Regex("\\s+")
     private val chipTagPattern = Regex("""(\S*)\s*[（(]\s*([^）)]+?)\s*[）)]""")
     private val chipPrefixes = listOf(
-        "female:", "male:", "tag:", "series:", "character:", "artist:", "group:", "type:",
+        "female:", "male:", "tag:", "series:", "character:", "artist:", "group:", "type:", "language:",
     )
     private val namespaces = setOf(
-        "female", "male", "tag", "series", "character", "artist", "group", "type",
+        "female", "male", "tag", "series", "character", "artist", "group", "type", "language",
     )
 
     private fun normalizeChips(query: String): String {
@@ -769,6 +863,7 @@ class Hitomi : HttpSource(), ConfigurableSource {
                 "artist" -> SearchTerm(negative, "artist", name, false)
                 "group" -> SearchTerm(negative, "group", name, false)
                 "type" -> SearchTerm(negative, "type", name, false)
+                "language" -> SearchTerm(negative, "language", name, false)
                 else -> SearchTerm(negative, "tag", name, false)
             }
         }
@@ -782,6 +877,16 @@ class Hitomi : HttpSource(), ConfigurableSource {
             .flatMap { parseTerms(normalizeChips(it)) }
             .filter { it.area != "title" }
             .map { it.copy(negative = true) }
+    }
+
+    private fun languagePath(language: String, sortPrefix: String): String {
+        val value = language.lowercase(Locale.ROOT).replace(" ", "%20")
+        return when {
+            sortPrefix.startsWith("popular/") ->
+                "popular/${sortPrefix.removePrefix("popular/").removeSuffix("/")}-$value.nozomi"
+            sortPrefix == "date/published/" -> "date/published-$value.nozomi"
+            else -> "index-$value.nozomi"
+        }
     }
 
     private fun tagPath(term: SearchTerm, sortPrefix: String, lang: String): String {
@@ -956,7 +1061,7 @@ class Hitomi : HttpSource(), ConfigurableSource {
 
     private fun searchTagKey(term: SearchTerm): String? = when (term.area) {
         "tag" -> if (term.value.contains(':')) term.value else "tag:${term.value}"
-        "series", "character", "artist", "group", "type" -> "${term.area}:${term.value}"
+        "series", "character", "artist", "group", "type", "language" -> "${term.area}:${term.value}"
         else -> null
     }
 
@@ -1573,6 +1678,7 @@ private object Translations {
             "character" to 5,
             "artist" to 6,
             "group" to 7,
+            "language" to 8,
         )
         val keys = root.keys()
         while (keys.hasNext()) {
@@ -1596,6 +1702,7 @@ private object Translations {
                     "character" -> ReverseTag(namespace, "character", english)
                     "artist" -> ReverseTag(namespace, "artist", english)
                     "group" -> ReverseTag(namespace, "group", english)
+                    "language" -> ReverseTag(namespace, "language", english)
                     else -> null
                 } ?: continue
 
