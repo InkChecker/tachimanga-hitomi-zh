@@ -47,6 +47,9 @@ class Hitomi : HttpSource() {
     private var popularCache: PopularCache? = null
 
     @Volatile
+    private var multiSearchCache: Pair<String, List<Int>>? = null
+
+    @Volatile
     private var galleriesIndexVersion: String? = null
 
     @Volatile
@@ -74,14 +77,18 @@ class Hitomi : HttpSource() {
     override fun popularMangaRequest(page: Int): Request =
         nozomiRequest("popular/year-all.nozomi", page)
 
-    override fun popularMangaParse(response: Response): MangasPage =
-        nozomiParse(response)
+    override fun popularMangaParse(response: Response): MangasPage {
+        Translations.ensureLoaded(client, headers)
+        return nozomiParse(response)
+    }
 
     override fun latestUpdatesRequest(page: Int): Request =
         nozomiRequest("index-all.nozomi", page)
 
-    override fun latestUpdatesParse(response: Response): MangasPage =
-        nozomiParse(response)
+    override fun latestUpdatesParse(response: Response): MangasPage {
+        Translations.ensureLoaded(client, headers)
+        return nozomiParse(response)
+    }
 
     // ======================== 搜索 ========================
 
@@ -120,83 +127,82 @@ class Hitomi : HttpSource() {
         }
 
         if (query.isNotBlank()) {
-            val q = query.trim().lowercase(Locale.ROOT).replace('_', ' ')
-
-            // 详情页的标签显示成中文，点标签时把中文反向映射回英文 tag，
-            // 并用 -all 搜索，这样能拿到不同语言的作品。
-            if (!q.contains(':')) {
-                if (!Translations.isReady && q.any { it in '一'..'鿿' }) {
-                    Translations.ensureLoaded(client, headers)
-                }
-                val reverse = Translations.toEnglish(q)
-                if (reverse != null) {
-                    val tag = reverse.tag.replace(" ", "%20")
-                    return nozomiRequest("${reverse.area}/$sortPrefix$tag-all.nozomi", page)
-                }
+            if (!Translations.isReady && query.any { it in '一'..'鿿' }) {
+                Translations.ensureLoaded(client, headers)
             }
 
-            when {
-                q.startsWith("female:") || q.startsWith("male:") -> {
-                    return nozomiRequest("tag/$sortPrefix${q.replace(" ", "%20")}-$lang.nozomi", page)
-                }
-                q.contains(':') -> {
-                    val area = q.substringBefore(':').trim()
-                    val tag = q.substringAfter(':').trim().replace(" ", "%20")
-                    return nozomiRequest("$area/$sortPrefix$tag-$lang.nozomi", page)
-                }
-                else -> {
-                    val allIds = titleSearch(q)
-                    if (allIds != null) {
-                        if (sortIndex in 2..5) {
-                            val period = when (sortIndex) {
-                                2 -> "today"
-                                3 -> "week"
-                                4 -> "month"
-                                else -> "year"
-                            }
-                            val titleIds = allIds.toHashSet()
-                            val target = minOf(start + pageSize + 1, allIds.size)
-                            val deadline = System.currentTimeMillis() + 4_000
+            val normalized = extractChipTag(query) ?: query
+            val terms = parseTerms(normalized)
+            val blockTerms = parseBlockTerms(
+                filters.filterIsInstance<BlockFilter>().firstOrNull()?.state.orEmpty(),
+            )
+            val positives = terms.filter { !it.negative }
+            val negatives = terms.filter { it.negative }.map { it.copy(negative = false) } + blockTerms
 
-                            val popLang = popularLang(lang, q)
-                            var cache = getPopularCache("popular/$period-$popLang.nozomi")
-                            var matches = fillSortedIds(cache, titleIds, target, deadline)
-                            var sortedOk = matches.size >= target || cache.eof
+            if (positives.isEmpty()) {
+                return idsPage(emptyList(), false)
+            }
 
-                            if (!sortedOk && popLang != "all" && System.currentTimeMillis() < deadline) {
-                                val allCache = getPopularCache("popular/$period-all.nozomi")
-                                val allMatches = fillSortedIds(allCache, titleIds, target, deadline)
-                                if (allMatches.size > matches.size) {
-                                    cache = allCache
-                                    matches = allMatches
-                                }
-                                sortedOk = matches.size >= target || cache.eof
-                            }
+            if (positives.size > 1 || negatives.isNotEmpty()) {
+                return complexSearch(page, positives, negatives, lang, sortPrefix)
+            }
 
-                            // 扫不动或结果残缺时退回默认排序，别让整个请求超时
-                            if (!sortedOk) {
-                                return idsPage(
-                                    allIds.drop(start).take(pageSize),
-                                    allIds.size > start + pageSize,
-                                )
-                            }
+            val term = positives.first()
+            if (term.area != "title") {
+                return nozomiRequest(tagPath(term, sortPrefix, lang), page)
+            }
 
-                            return idsPage(
-                                matches.drop(start).take(pageSize),
-                                matches.size > start + pageSize || !cache.eof,
-                            )
+            val q = term.value
+            val allIds = titleSearch(q)
+            if (allIds != null) {
+                if (sortIndex in 2..5) {
+                    val period = when (sortIndex) {
+                        2 -> "today"
+                        3 -> "week"
+                        4 -> "month"
+                        else -> "year"
+                    }
+                    val titleIds = allIds.toHashSet()
+                    val target = minOf(start + pageSize + 1, allIds.size)
+                    val deadline = System.currentTimeMillis() + 4_000
+
+                    val popLang = popularLang(lang, q)
+                    var cache = getPopularCache("popular/$period-$popLang.nozomi")
+                    var matches = fillSortedIds(cache, titleIds, target, deadline)
+                    var sortedOk = matches.size >= target || cache.eof
+
+                    if (!sortedOk && popLang != "all" && System.currentTimeMillis() < deadline) {
+                        val allCache = getPopularCache("popular/$period-all.nozomi")
+                        val allMatches = fillSortedIds(allCache, titleIds, target, deadline)
+                        if (allMatches.size > matches.size) {
+                            cache = allCache
+                            matches = allMatches
                         }
+                        sortedOk = matches.size >= target || cache.eof
+                    }
+
+                    // 扫不动或结果残缺时退回默认排序，别让整个请求超时
+                    if (!sortedOk) {
                         return idsPage(
                             allIds.drop(start).take(pageSize),
                             allIds.size > start + pageSize,
                         )
                     }
 
-                    // galleriesindex 查不到时，退化为按标签路径搜索
-                    val rawPath = resolveTagPath(q).removeSuffix("-all.nozomi") + "-$lang.nozomi"
-                    return nozomiRequest(withSort(rawPath, sortPrefix), page)
+                    return idsPage(
+                        matches.drop(start).take(pageSize),
+                        matches.size > start + pageSize || !cache.eof,
+                    )
                 }
+                return idsPage(
+                    allIds.drop(start).take(pageSize),
+                    allIds.size > start + pageSize,
+                )
             }
+
+            // galleriesindex 查不到时，退化为按标签路径搜索
+            val rawPath = resolveTagPath(q).removeSuffix("-all.nozomi") + "-$lang.nozomi"
+            return nozomiRequest(withSort(rawPath, sortPrefix), page)
         }
 
         seriesFilter?.state?.takeIf { it.isNotBlank() }?.let {
@@ -252,12 +258,13 @@ class Hitomi : HttpSource() {
         val doc = Jsoup.parse(response.body!!.string())
         val href = doc.selectFirst("h1.lillie a")?.attr("href") ?: ""
         val id = href.substringAfterLast('-').removeSuffix(".html")
+        val entries = tagEntries(doc)
         return SManga.create().apply {
             title = doc.selectFirst("h1.lillie a")?.text() ?: "Unknown"
             url = "/galleries/$id"
             artist = doc.select(".artist-list li a").joinToString { it.text() }
             author = artist
-            genre = parseGenres(doc)
+            genre = entries.map { it.chip }.distinct().joinToString(", ")
             description = buildString {
                 doc.select(".series-list li a").firstOrNull()?.text()
                     ?.takeIf { it.isNotEmpty() }?.let { append("系列：$it\n") }
@@ -269,8 +276,13 @@ class Hitomi : HttpSource() {
                         "Language" -> append("语言：$value\n")
                     }
                 }
+                val grouped = groupedTags(entries)
+                if (grouped.isNotEmpty()) {
+                    if (isNotEmpty()) append('\n')
+                    append(grouped)
+                }
                 if (Translations.isReady) {
-                    append("标签译名来自 EhTagTranslation（CC BY-NC-SA）")
+                    append("\n\n标签译名来自 EhTagTranslation（CC BY-NC-SA）")
                 }
             }
             status = SManga.COMPLETED
@@ -281,25 +293,99 @@ class Hitomi : HttpSource() {
         }
     }
 
-    private fun parseGenres(doc: Document): String {
+    private fun decodeUrl(value: String): String =
+        runCatching { URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
+
+    private data class TagEntry(
+        val namespace: String,
+        val name: String,
+        val english: String,
+        val chip: String,
+    )
+
+    private fun tagEntries(doc: Document): List<TagEntry> {
         return doc.select(".relatedtags li a").mapNotNull { el ->
             var path = el.attr("href")
                 .removeSuffix("-all.html")
                 .removeSuffix(".html")
                 .removePrefix("/")
             if (path.isEmpty()) return@mapNotNull null
-            path = when {
-                path.startsWith("tag/") -> path.removePrefix("tag/")
-                path.startsWith("series/") -> "series:" + path.removePrefix("series/")
-                path.startsWith("character/") -> "character:" + path.removePrefix("character/")
-                path.startsWith("artist/") -> "artist:" + path.removePrefix("artist/")
-                path.startsWith("group/") -> "group:" + path.removePrefix("group/")
-                path.startsWith("language/") -> "language:" + path.removePrefix("language/")
-                path.startsWith("type/") -> "type:" + path.removePrefix("type/")
-                else -> path
+
+            val namespace: String
+            val name: String
+            when {
+                path.startsWith("tag/") -> {
+                    val decoded = decodeUrl(path.removePrefix("tag/"))
+                    if (decoded.contains(':')) {
+                        namespace = decoded.substringBefore(':').lowercase(Locale.ROOT)
+                        name = decoded.substringAfter(':').trim()
+                    } else {
+                        namespace = "tag"
+                        name = decoded.trim()
+                    }
+                }
+                path.startsWith("series/") -> {
+                    namespace = "series"
+                    name = decodeUrl(path.removePrefix("series/"))
+                }
+                path.startsWith("character/") -> {
+                    namespace = "character"
+                    name = decodeUrl(path.removePrefix("character/"))
+                }
+                path.startsWith("artist/") -> {
+                    namespace = "artist"
+                    name = decodeUrl(path.removePrefix("artist/"))
+                }
+                path.startsWith("group/") -> {
+                    namespace = "group"
+                    name = decodeUrl(path.removePrefix("group/"))
+                }
+                path.startsWith("type/") -> {
+                    namespace = "type"
+                    name = decodeUrl(path.removePrefix("type/"))
+                }
+                path.startsWith("language/") -> {
+                    namespace = "language"
+                    name = decodeUrl(path.removePrefix("language/"))
+                }
+                else -> return@mapNotNull null
             }
-            Translations.translate(path)
-        }.distinct().joinToString(", ")
+
+            val english = "$namespace:$name"
+            val chinese = Translations.translate(english).trim()
+            val chip = if (chinese.isNotEmpty() &&
+                !chinese.equals(english, ignoreCase = true) &&
+                !chinese.equals(name, ignoreCase = true)
+            ) {
+                "$chinese ($english)"
+            } else {
+                english
+            }
+            TagEntry(namespace, name, english, chip)
+        }.distinctBy { it.english }
+    }
+
+    private fun groupedTags(entries: List<TagEntry>): String {
+        val groups = LinkedHashMap<String, MutableList<String>>()
+        for (entry in entries) {
+            val header = when (entry.namespace) {
+                "female" -> "女性"
+                "male" -> "男性"
+                "tag" -> "标签"
+                "series" -> "原作"
+                "character" -> "角色"
+                "artist" -> "画师"
+                "group" -> "团队"
+                "type" -> "类型"
+                "language" -> "语言"
+                else -> "其它"
+            }
+            groups.getOrPut(header) { mutableListOf() }
+                .add(Translations.translate(entry.english))
+        }
+        return groups.entries.joinToString("\n") { (header, values) ->
+            "【$header】${values.distinct().joinToString("、")}"
+        }
     }
 
     // ======================== 章节 ========================
@@ -379,6 +465,9 @@ class Hitomi : HttpSource() {
         Filter.Separator(),
         Filter.Header("或按类型筛选"),
         TypeFilter(),
+        Filter.Separator(),
+        Filter.Header("屏蔽词（搜索时排除，需写标签）"),
+        BlockFilter(),
     )
 
     class SeriesFilter : Filter.Text("系列")
@@ -400,6 +489,130 @@ class Hitomi : HttpSource() {
         "类型",
         arrayOf("全部", "同人志", "漫画", "画师CG", "游戏CG", "图集", "动画"),
     )
+
+    class BlockFilter : Filter.Text("屏蔽标签（逗号/空格分隔）")
+
+    // ======================== 多标签 / 屏蔽 ========================
+
+    private data class SearchTerm(
+        val negative: Boolean,
+        val area: String,
+        val value: String,
+        val sorted: Boolean,
+    )
+
+    private val whitespace = Regex("\\s+")
+    private val chipPattern = Regex("""^\s*.*?[（(]\s*([^）)]+?)\s*[）)]\s*$""")
+    private val chipPrefixes = listOf(
+        "female:", "male:", "tag:", "series:", "character:", "artist:", "group:", "type:",
+    )
+
+    private fun extractChipTag(query: String): String? {
+        val inner = chipPattern.find(query)?.groupValues?.get(1)?.trim() ?: return null
+        return inner.takeIf { text -> chipPrefixes.any { text.startsWith(it) } }
+    }
+
+    private fun parseTerms(raw: String): List<SearchTerm> {
+        if (raw.isBlank()) return emptyList()
+        return raw.trim().split(whitespace).filter { it.isNotBlank() }.map { token ->
+            var value = token.trim()
+            val negative = value.startsWith("-")
+            if (negative) value = value.removePrefix("-")
+            value = value.replace('_', ' ').trim()
+            if (value.isEmpty()) return@map SearchTerm(negative, "title", "", false)
+
+            if (!value.contains(':')) {
+                val reverse = Translations.toEnglish(value)
+                if (reverse != null) {
+                    return@map SearchTerm(negative, reverse.area, reverse.tag, false)
+                }
+                return@map SearchTerm(negative, "title", value.lowercase(Locale.ROOT), false)
+            }
+
+            val namespace = value.substringBefore(':').lowercase(Locale.ROOT)
+            val name = value.substringAfter(':').trim().lowercase(Locale.ROOT)
+            when (namespace) {
+                "female", "male" -> SearchTerm(negative, "tag", "$namespace:$name", false)
+                "tag" -> SearchTerm(negative, "tag", name, false)
+                "series" -> SearchTerm(negative, "series", name, false)
+                "character" -> SearchTerm(negative, "character", name, false)
+                "artist" -> SearchTerm(negative, "artist", name, false)
+                "group" -> SearchTerm(negative, "group", name, false)
+                "type" -> SearchTerm(negative, "type", name, false)
+                else -> SearchTerm(negative, "tag", name, false)
+            }
+        }
+    }
+
+    private fun parseBlockTerms(raw: String): List<SearchTerm> {
+        if (raw.isBlank()) return emptyList()
+        return raw.split(",", "，", "\n", "\r")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .flatMap { parseTerms(it) }
+            .filter { it.area != "title" }
+            .map { it.copy(negative = true) }
+    }
+
+    private fun tagPath(term: SearchTerm, sortPrefix: String, lang: String): String {
+        val value = term.value.replace(" ", "%20")
+        val suffix = "-$lang.nozomi"
+        return when (term.area) {
+            "series" -> "series/$sortPrefix$value$suffix"
+            "character" -> "character/$sortPrefix$value$suffix"
+            "artist" -> "artist/$sortPrefix$value$suffix"
+            "group" -> "group/$sortPrefix$value$suffix"
+            "type" -> "type/$sortPrefix$value$suffix"
+            else -> "tag/$sortPrefix$value$suffix"
+        }
+    }
+
+    private fun fetchTermIds(term: SearchTerm, lang: String, sortPrefix: String): List<Int> {
+        if (term.area == "title") {
+            return titleSearch(term.value) ?: emptyList()
+        }
+        val path = tagPath(term, sortPrefix, lang)
+        val response = client.newCall(
+            GET("$ltnUrl/$path", headersBuilder().build()),
+        ).execute()
+        if (!response.isSuccessful && response.code != 206) return emptyList()
+        return parseNozomiBinary(response.body?.bytes() ?: ByteArray(0))
+    }
+
+    private fun complexSearch(
+        page: Int,
+        positives: List<SearchTerm>,
+        negatives: List<SearchTerm>,
+        lang: String,
+        sortPrefix: String,
+    ): Request {
+        val key = buildString {
+            append(lang).append('|').append(sortPrefix).append('|')
+            positives.forEach { append(it.area).append(':').append(it.value).append('+') }
+            append('|')
+            negatives.forEach { append(it.area).append(':').append(it.value).append('-') }
+        }
+        val cached = multiSearchCache?.takeIf { it.first == key }?.second
+        val ids = cached ?: run {
+            val first = positives.first()
+            val basePrefix = if (first.area != "title") sortPrefix else ""
+            var result = fetchTermIds(first, lang, basePrefix)
+            for (term in positives.drop(1)) {
+                val set = fetchTermIds(term, lang, "").toHashSet()
+                result = result.filter { it in set }
+            }
+            for (term in negatives) {
+                val set = fetchTermIds(term, lang, "").toHashSet()
+                result = result.filter { it !in set }
+            }
+            multiSearchCache = Pair(key, result)
+            result
+        }
+        val start = (page - 1) * pageSize
+        pendingIds = ids.drop(start).take(pageSize)
+        pendingHasNext = ids.size > start + pageSize
+        return GET("$ltnUrl/index-all.nozomi", headersBuilder().add("Range", "bytes=0-3").build())
+    }
 
     // ======================== 列表解析 ========================
 
@@ -775,7 +988,7 @@ private object Translations {
         synchronized(this) {
             if (data != null) return
             val now = System.currentTimeMillis()
-            if (now - lastAttempt < 5 * 60_000L) return
+            if (now - lastAttempt < 60_000L) return
             lastAttempt = now
 
             val urls = if (traditional) {
