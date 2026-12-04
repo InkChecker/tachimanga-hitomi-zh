@@ -1,0 +1,32 @@
+{
+  "name": "Hitomi 中文源",
+  "badgeLabel": "HITOMI",
+  "signingKey": "95443372ef8e853b134e4575e68d91800eccaed5941dbce8bb804e66e1979407",
+  "contact": {
+    "website": "https://github.com/InkChecker/tachimanga-hitomi-zh"
+  },
+  "extensionList": {
+    "extensions": [
+      {
+        "name": "Hitomi.la",
+        "packageName": "eu.kanade.tachiyomi.extension.zh.hitomi",
+        "resources": {
+          "apkUrl": "https://raw.githubusercontent.com/InkChecker/tachimanga-hitomi-zh/repo/apk/hitomi-zh-v44.apk",
+          "iconUrl": "https://raw.githubusercontent.com/InkChecker/tachimanga-hitomi-zh/repo/icon/eu.kanade.tachiyomi.extension.zh.hitomi.png"
+        },
+        "extensionLib": "1.6",
+        "versionCode": "44",
+        "versionName": "1.4.44",
+        "contentWarning": "CONTENT_WARNING_NSFW",
+        "sources": [
+          {
+            "id": "584889515970211990",
+            "name": "Hitomi.la",
+            "language": "zh",
+            "homeUrl": "https://hitomi.la"
+          }
+        ]
+      }
+    ]
+  }
+}
