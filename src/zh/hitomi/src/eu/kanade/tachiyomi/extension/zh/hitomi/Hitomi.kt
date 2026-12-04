@@ -163,6 +163,12 @@ class Hitomi : HttpSource(), ConfigurableSource {
         private var memorySortSet = false
     }
 
+    private fun configuredSort(): Int {
+        val stored = appPrefs()?.getString(SORT_KEY, null)?.toIntOrNull()
+        val value = if (memorySortSet) memorySort else stored ?: 0
+        return value.coerceIn(0, 5)
+    }
+
     private fun appPrefs(): SharedPreferences? {
         var prefs = prefsRef
         if (prefs == null) {
@@ -236,16 +242,7 @@ class Hitomi : HttpSource(), ConfigurableSource {
             else -> "all"
         }
 
-        val filterSort = sortFilter?.state?.index ?: 0
-        val sortPrefs = appPrefs()
-        if (filterSort != 0) {
-            memorySort = filterSort
-            memorySortSet = true
-            sortPrefs?.edit()?.putString(SORT_KEY, filterSort.toString())?.apply()
-        }
-        val storedSort = sortPrefs?.getString(SORT_KEY, null)?.toIntOrNull()
-        val configuredSort = if (memorySortSet) memorySort else storedSort ?: 0
-        val sortIndex = if (filterSort != 0) filterSort else configuredSort
+        val sortIndex = sortFilter?.state?.index ?: 0
         val sortPrefix = when (sortIndex) {
             1 -> "date/published/"
             2 -> "popular/today/"
@@ -615,21 +612,24 @@ class Hitomi : HttpSource(), ConfigurableSource {
 
     // ======================== 筛选器 ========================
 
-    override fun getFilterList() = FilterList(
-        Filter.Header("按字段搜索（留空忽略）"),
-        SeriesFilter(),
-        ArtistFilter(),
-        CharacterFilter(),
-        Filter.Separator(),
-        LanguageFilter(),
-        SortFilter(),
-        Filter.Separator(),
-        Filter.Header("或按类型筛选"),
-        TypeFilter(),
-        Filter.Separator(),
-        Filter.Header("屏蔽词（搜索时排除，需写标签）"),
-        BlockFilter(),
-    )
+    override fun getFilterList(): FilterList {
+        val defaultSort = configuredSort()
+        return FilterList(
+            Filter.Header("按字段搜索（留空忽略）"),
+            SeriesFilter(),
+            ArtistFilter(),
+            CharacterFilter(),
+            Filter.Separator(),
+            LanguageFilter(),
+            SortFilter(defaultSort),
+            Filter.Separator(),
+            Filter.Header("或按类型筛选"),
+            TypeFilter(),
+            Filter.Separator(),
+            Filter.Header("屏蔽词（搜索时排除，需写标签）"),
+            BlockFilter(),
+        )
+    }
 
     class SeriesFilter : Filter.Text("系列")
     class ArtistFilter : Filter.Text("画师")
@@ -640,10 +640,10 @@ class Hitomi : HttpSource(), ConfigurableSource {
         arrayOf("全部", "英语", "西班牙语", "中文", "日语"),
     )
 
-    class SortFilter : Filter.Sort(
+    class SortFilter(defaultIndex: Int = 0) : Filter.Sort(
         "排序",
         arrayOf("日期添加", "日期发布", "今日热门", "本周热门", "本月热门", "本年热门"),
-        Filter.Sort.Selection(0, false),
+        Filter.Sort.Selection(defaultIndex.coerceIn(0, 5), false),
     )
 
     class TypeFilter : Filter.Select<String>(
