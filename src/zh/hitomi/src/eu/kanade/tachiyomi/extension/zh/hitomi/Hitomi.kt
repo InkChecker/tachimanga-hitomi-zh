@@ -560,7 +560,7 @@ class Hitomi : HttpSource() {
     )
 
     private val whitespace = Regex("\\s+")
-    private val chipTagPattern = Regex("""\S*\s*[（(]\s*([^）)]+?)\s*[）)]""")
+    private val chipTagPattern = Regex("""(\S*)\s*[（(]\s*([^）)]+?)\s*[）)]""")
     private val chipPrefixes = listOf(
         "female:", "male:", "tag:", "series:", "character:", "artist:", "group:", "type:",
     )
@@ -571,8 +571,14 @@ class Hitomi : HttpSource() {
     private fun normalizeChips(query: String): String {
         val normalized = query.replace("%20", " ").replace('+', ' ')
         return chipTagPattern.replace(normalized) { match ->
-            val inner = match.groupValues[1].trim()
-            if (chipPrefixes.any { inner.startsWith(it) }) " $inner " else match.value
+            val label = match.groupValues[1]
+            val inner = match.groupValues[2].trim()
+            if (chipPrefixes.any { inner.startsWith(it) }) {
+                val minus = if (label.startsWith("-")) "-" else ""
+                " $minus$inner "
+            } else {
+                match.value
+            }
         }
     }
 
@@ -590,7 +596,15 @@ class Hitomi : HttpSource() {
             joining = false
         }
 
-        for (token in tokens) {
+        var pendingNegative = false
+        for (rawToken in tokens) {
+            if (rawToken == "-") {
+                pendingNegative = true
+                continue
+            }
+            val token = if (pendingNegative) "-$rawToken" else rawToken
+            pendingNegative = false
+
             val body = token.removePrefix("-")
             val namespace = if (body.contains(':')) {
                 body.substringBefore(':').lowercase(Locale.ROOT)
@@ -630,6 +644,15 @@ class Hitomi : HttpSource() {
                 if (reverse != null) {
                     return@map SearchTerm(negative, reverse.area, reverse.tag, false)
                 }
+                if (negative) {
+                    val lower = value.lowercase(Locale.ROOT)
+                    for (candidate in listOf("female:$lower", "male:$lower", "tag:$lower")) {
+                        val tagTerm = SearchTerm(true, "tag", candidate, false)
+                        if (tagExists(tagPath(tagTerm, "", "all"))) {
+                            return@map tagTerm
+                        }
+                    }
+                }
                 return@map SearchTerm(negative, "title", value.lowercase(Locale.ROOT), false)
             }
 
@@ -653,7 +676,7 @@ class Hitomi : HttpSource() {
         return raw.split(",", "，", "\n", "\r")
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-            .flatMap { parseTerms(it) }
+            .flatMap { parseTerms(normalizeChips(it)) }
             .filter { it.area != "title" }
             .map { it.copy(negative = true) }
     }
@@ -999,7 +1022,15 @@ class Hitomi : HttpSource() {
                 val member = set.toHashSet()
                 result = result.filter { it in member }
             }
-            for (set in negativeSets) {
+            for ((index, set) in negativeSets.withIndex()) {
+                val term = negatives[index]
+                if (set.isEmpty() && term.area != "title") {
+                    val size = urlSize("$ltnUrl/${tagPath(term, "", lang)}")
+                    if (size != null && size > 4) {
+                        // 排除集合没下下来，宁可返回空，也不能把被屏蔽的标签放出来
+                        return emptyPageRequest()
+                    }
+                }
                 val member = set.toHashSet()
                 result = result.filter { it !in member }
             }
