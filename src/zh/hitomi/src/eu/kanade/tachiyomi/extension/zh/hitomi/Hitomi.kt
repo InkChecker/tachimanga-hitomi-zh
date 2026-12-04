@@ -22,6 +22,7 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import okio.ByteString.Companion.decodeBase64
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -161,23 +162,61 @@ class Hitomi : HttpSource(), ConfigurableSource {
 
         @Volatile
         private var memorySortSet = false
+
+        private val stateDir: File by lazy {
+            val home = System.getProperty("user.home")
+            val tmp = System.getProperty("java.io.tmpdir")
+            listOfNotNull(home, tmp)
+                .map { File(it) }
+                .firstOrNull { it.exists() && it.canWrite() }
+                ?: File(".")
+        }
+
+        private fun stateFile(name: String) = File(stateDir, name)
+
+        private fun readState(name: String): String =
+            runCatching { stateFile(name).takeIf { it.exists() }?.readText().orEmpty() }
+                .getOrDefault("")
+
+        private fun writeState(name: String, value: String) {
+            runCatching { stateFile(name).writeText(value) }
+        }
     }
 
     private fun configuredSort(): Int {
+        if (memorySortSet) return memorySort.coerceIn(0, 5)
         val stored = appPrefs()?.getString(SORT_KEY, null)?.toIntOrNull()
-        val value = if (memorySortSet) memorySort else stored ?: 0
-        return value.coerceIn(0, 5)
+        if (stored != null) return stored.coerceIn(0, 5)
+        val fromFile = readState("hitomi_sort.txt").trim().toIntOrNull() ?: 0
+        return fromFile.coerceIn(0, 5)
+    }
+
+    private fun appContext(): android.content.Context? {
+        runCatching {
+            val app = Class.forName("android.app.ActivityThread")
+                .getMethod("currentApplication")
+                .invoke(null) as? android.content.Context
+            if (app != null) return app
+        }
+        runCatching {
+            val app = Class.forName("android.app.AppGlobals")
+                .getMethod("getInitialApplication")
+                .invoke(null) as? android.content.Context
+            if (app != null) return app
+        }
+        runCatching {
+            val cls = Class.forName("android.app.ActivityThread")
+            val thread = cls.getMethod("currentActivityThread").invoke(null)
+            val app = thread?.javaClass?.getMethod("getApplication")?.invoke(thread) as? android.content.Context
+            if (app != null) return app
+        }
+        return null
     }
 
     private fun appPrefs(): SharedPreferences? {
         var prefs = prefsRef
         if (prefs == null) {
-            prefs = runCatching {
-                val app = Class.forName("android.app.ActivityThread")
-                    .getMethod("currentApplication")
-                    .invoke(null) as? android.content.Context
-                app?.let { PreferenceManager.getDefaultSharedPreferences(it) }
-            }.getOrNull()
+            prefs = appContext()?.let { PreferenceManager.getDefaultSharedPreferences(it) }
             prefsRef = prefs
         }
         return prefs
@@ -201,6 +240,7 @@ class Hitomi : HttpSource(), ConfigurableSource {
                 val value = newValue as String
                 memoryBlocklist = value
                 memoryBlocklistSet = true
+                writeState("hitomi_block.txt", value)
                 prefs?.edit()?.putString(BLOCK_KEY, value)?.apply()
                 true
             }
@@ -215,6 +255,7 @@ class Hitomi : HttpSource(), ConfigurableSource {
                 val index = (newValue as String).trim().toIntOrNull()?.coerceIn(0, 5) ?: 0
                 memorySort = index
                 memorySortSet = true
+                writeState("hitomi_sort.txt", index.toString())
                 prefs?.edit()?.putString(SORT_KEY, index.toString())?.apply()
                 true
             }
@@ -270,9 +311,11 @@ class Hitomi : HttpSource(), ConfigurableSource {
             val filterBlock = filters.filterIsInstance<BlockFilter>().firstOrNull()?.state.orEmpty()
             val blockPrefs = appPrefs()
             val storedBlock = blockPrefs?.getString(BLOCK_KEY, null)
+            val fileBlock = readState("hitomi_block.txt")
             val persistentBlock = when {
                 memoryBlocklistSet -> memoryBlocklist
                 !storedBlock.isNullOrBlank() -> storedBlock
+                fileBlock.isNotBlank() -> fileBlock
                 else -> ""
             }
             if (filterBlock.isNotBlank()) {
