@@ -1,6 +1,11 @@
 package eu.kanade.tachiyomi.extension.zh.hitomi
 
+import android.content.SharedPreferences
+import androidx.preference.EditTextPreference
+import androidx.preference.PreferenceManager
+import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
@@ -28,7 +33,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 
-class Hitomi : HttpSource() {
+class Hitomi : HttpSource(), ConfigurableSource {
 
     override val name = "Hitomi.la"
     override val baseUrl = "https://hitomi.la"
@@ -136,6 +141,51 @@ class Hitomi : HttpSource() {
         return nozomiParse(response)
     }
 
+    // ======================== 设置 ========================
+
+    companion object {
+        private const val BLOCK_KEY = "blocked_tags"
+
+        @Volatile
+        private var prefsRef: SharedPreferences? = null
+    }
+
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        val context = screen.context
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        prefsRef = prefs
+
+        val edit = EditTextPreference(context).apply {
+            key = BLOCK_KEY
+            title = "屏蔽标签"
+            dialogTitle = "屏蔽标签"
+            dialogMessage = "搜索时自动排除，不会显示在搜索栏。多个用逗号分隔，例如：female:small breasts, male:sole male"
+            summary = prefs.getString(BLOCK_KEY, "").orEmpty().ifBlank { "未设置" }
+            text = prefs.getString(BLOCK_KEY, "").orEmpty()
+            setOnPreferenceChangeListener { _, newValue ->
+                val value = newValue as String
+                prefs.edit().putString(BLOCK_KEY, value).apply()
+                summary = value.ifBlank { "未设置" }
+                true
+            }
+        }
+        screen.addPreference(edit)
+    }
+
+    private fun settingsBlocklist(): String {
+        var prefs = prefsRef
+        if (prefs == null) {
+            prefs = runCatching {
+                val app = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentApplication")
+                    .invoke(null) as? android.content.Context
+                app?.let { PreferenceManager.getDefaultSharedPreferences(it) }
+            }.getOrNull()
+            prefsRef = prefs
+        }
+        return prefs?.getString(BLOCK_KEY, "").orEmpty()
+    }
+
     // ======================== 搜索 ========================
 
     override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
@@ -182,9 +232,11 @@ class Hitomi : HttpSource() {
 
             val normalized = normalizeChips(query)
             val terms = parseTerms(normalized)
-            val blockTerms = parseBlockTerms(
-                filters.filterIsInstance<BlockFilter>().firstOrNull()?.state.orEmpty(),
-            )
+            val filterBlock = filters.filterIsInstance<BlockFilter>().firstOrNull()?.state.orEmpty()
+            val combinedBlock = listOf(filterBlock, settingsBlocklist())
+                .filter { it.isNotBlank() }
+                .joinToString(",")
+            val blockTerms = parseBlockTerms(combinedBlock)
             val positives = terms.filter { !it.negative }
             val negatives = terms.filter { it.negative }.map { it.copy(negative = false) } + blockTerms
 
