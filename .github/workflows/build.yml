@@ -61,6 +61,7 @@ jobs:
       - name: Generate repository index
         env:
           REPO: ${{ github.repository }}
+          KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
         run: python3 scripts/make_index.py
 
       - name: Upload artifact
