@@ -85,6 +85,13 @@ class Hitomi : HttpSource() {
             .build()
     }
 
+    private val blockClient by lazy {
+        client.newBuilder()
+            .callTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
     private val termCache = HashMap<String, List<Int>>()
 
     @Volatile
@@ -95,6 +102,17 @@ class Hitomi : HttpSource() {
         var offset = 0L
         var eof = false
     }
+
+    @Volatile
+    private var candidateCache: CandidateCache? = null
+
+    private class CandidateCache(val key: String, val path: String) {
+        val matched = ArrayList<Int>()
+        var offset = 0L
+        var eof = false
+    }
+
+    private val blockCache = java.util.concurrent.ConcurrentHashMap<Int, SManga>()
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .add("Referer", baseUrl)
@@ -162,7 +180,7 @@ class Hitomi : HttpSource() {
                 Translations.ensureLoaded(client, headers)
             }
 
-            val normalized = extractChipTag(query) ?: query
+            val normalized = normalizeChips(query)
             val terms = parseTerms(normalized)
             val blockTerms = parseBlockTerms(
                 filters.filterIsInstance<BlockFilter>().firstOrNull()?.state.orEmpty(),
@@ -186,7 +204,9 @@ class Hitomi : HttpSource() {
 
             val term = positives.first()
             if (term.area != "title") {
-                return nozomiRequest(tagPath(term, sortPrefix, lang), page)
+                val path = tagPath(term, sortPrefix, lang)
+                if (!tagExists(path)) return idsPage(emptyList(), false)
+                return nozomiRequest(path, page)
             }
 
             val q = term.value
@@ -239,7 +259,9 @@ class Hitomi : HttpSource() {
 
             // galleriesindex 查不到时，退化为按标签路径搜索
             val rawPath = resolveTagPath(q).removeSuffix("-all.nozomi") + "-$lang.nozomi"
-            return nozomiRequest(withSort(rawPath, sortPrefix), page)
+            val path = withSort(rawPath, sortPrefix)
+            if (!tagExists(path)) return idsPage(emptyList(), false)
+            return nozomiRequest(path, page)
         }
 
         seriesFilter?.state?.takeIf { it.isNotBlank() }?.let {
@@ -538,7 +560,7 @@ class Hitomi : HttpSource() {
     )
 
     private val whitespace = Regex("\\s+")
-    private val chipPattern = Regex("""^\s*.*?[（(]\s*([^）)]+?)\s*[）)]\s*$""")
+    private val chipTagPattern = Regex("""\S*\s*[（(]\s*([^）)]+?)\s*[）)]""")
     private val chipPrefixes = listOf(
         "female:", "male:", "tag:", "series:", "character:", "artist:", "group:", "type:",
     )
@@ -546,10 +568,12 @@ class Hitomi : HttpSource() {
         "female", "male", "tag", "series", "character", "artist", "group", "type",
     )
 
-    private fun extractChipTag(query: String): String? {
+    private fun normalizeChips(query: String): String {
         val normalized = query.replace("%20", " ").replace('+', ' ')
-        val inner = chipPattern.find(normalized)?.groupValues?.get(1)?.trim() ?: return null
-        return inner.takeIf { text -> chipPrefixes.any { text.startsWith(it) } }
+        return chipTagPattern.replace(normalized) { match ->
+            val inner = match.groupValues[1].trim()
+            if (chipPrefixes.any { inner.startsWith(it) }) " $inner " else match.value
+        }
     }
 
     private fun splitTerms(raw: String): List<String> {
@@ -656,11 +680,8 @@ class Hitomi : HttpSource() {
         synchronized(termCache) {
             termCache[key]?.let { return it }
         }
-        val response = termClient.newCall(
-            GET("$ltnUrl/$path", headersBuilder().build()),
-        ).execute()
-        if (!response.isSuccessful && response.code != 206) return emptyList()
-        val ids = parseNozomiBinary(response.body?.bytes() ?: ByteArray(0))
+        val bytes = fetchTermBytes(path) ?: return emptyList()
+        val ids = parseNozomiBinary(bytes)
         synchronized(termCache) {
             if (termCache.size >= 8) termCache.clear()
             termCache[key] = ids
@@ -668,10 +689,15 @@ class Hitomi : HttpSource() {
         return ids
     }
 
-    private fun termSize(term: SearchTerm, lang: String): Long? {
-        val path = tagPath(term, "", lang)
+    private fun termSize(term: SearchTerm, lang: String): Long? =
+        urlSize("$ltnUrl/${tagPath(term, "", lang)}")
+
+    private fun tagExists(path: String): Boolean =
+        urlSize("$ltnUrl/$path") != null
+
+    private fun urlSize(url: String): Long? {
         val request = Request.Builder()
-            .url("$ltnUrl/$path")
+            .url(url)
             .head()
             .headers(headersBuilder().build())
             .build()
@@ -683,6 +709,54 @@ class Hitomi : HttpSource() {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun fetchFullBytes(url: String): ByteArray? {
+        val response = termClient.newCall(
+            GET(url, headersBuilder().build()),
+        ).execute()
+        return if (response.isSuccessful || response.code == 206) {
+            response.body?.bytes()
+        } else {
+            null
+        }
+    }
+
+    /**
+     * 大索引（>512KB）按 512KB 分块并行下载，避免慢速网络下整份串行下载超时。
+     */
+    private fun fetchTermBytes(path: String): ByteArray? {
+        val url = "$ltnUrl/$path"
+        val size = urlSize(url) ?: return fetchFullBytes(url)
+        if (size <= 512L * 1024) return fetchFullBytes(url)
+
+        val chunk = 512L * 1024
+        val count = ((size + chunk - 1) / chunk).toInt()
+        val pool = Executors.newFixedThreadPool(minOf(count, 4))
+        val futures = (0 until count).map { index ->
+            pool.submit(
+                Callable {
+                    val start = index * chunk
+                    val end = minOf(start + chunk - 1, size - 1)
+                    fetchRange(termClient, url, start, end)
+                },
+            )
+        }
+        val parts = futures.map { it.get() }
+        pool.shutdown()
+
+        if (parts.any { it == null || it.isEmpty() }) {
+            return fetchFullBytes(url)
+        }
+        val total = parts.filterNotNull().sumOf { it.size }
+        val out = ByteArray(total)
+        var position = 0
+        for (part in parts) {
+            val bytes = part ?: return fetchFullBytes(url)
+            bytes.copyInto(out, position)
+            position += bytes.size
+        }
+        return out
     }
 
     /**
@@ -752,6 +826,139 @@ class Hitomi : HttpSource() {
         return GET("$ltnUrl/index-all.nozomi", headersBuilder().add("Range", "bytes=0-3").build())
     }
 
+    private data class BlockInfo(val manga: SManga, val tags: Set<String>)
+
+    private fun searchTagKey(term: SearchTerm): String? = when (term.area) {
+        "tag" -> if (term.value.contains(':')) term.value else "tag:${term.value}"
+        "series", "character", "artist", "group", "type" -> "${term.area}:${term.value}"
+        else -> null
+    }
+
+    private fun emptyPageRequest(): Request {
+        pendingIds = emptyList()
+        pendingHasNext = false
+        return GET("$ltnUrl/index-all.nozomi", headersBuilder().add("Range", "bytes=0-3").build())
+    }
+
+    /**
+     * 复杂查询不再下载完整的大标签索引，而是从第一个标签的排序结果里逐批取候选，
+     * 抓 galleryblock 直接核对标签/标题/排除项，凑够当前页就停。
+     */
+    private fun candidateSearch(
+        page: Int,
+        positives: List<SearchTerm>,
+        negatives: List<SearchTerm>,
+        lang: String,
+        sortPrefix: String,
+    ): Request? {
+        val base = positives.firstOrNull { it.area != "title" } ?: return null
+
+        for (term in positives) {
+            if (term.area != "title" && !tagExists(tagPath(term, "", lang))) {
+                return emptyPageRequest()
+            }
+        }
+
+        val path = tagPath(base, sortPrefix, lang)
+        if (!tagExists(path)) return emptyPageRequest()
+
+        val otherTags = positives.filter { it !== base }.mapNotNull { searchTagKey(it) }
+        val negativeTags = negatives.mapNotNull { searchTagKey(it) }
+        val titleSets = positives.filter { it.area == "title" }.map { term ->
+            titleSearch(term.value)?.toHashSet() ?: return emptyPageRequest()
+        }
+        val negativeTitleSets = negatives.filter { it.area == "title" }.map { term ->
+            titleSearch(term.value)?.toHashSet() ?: emptySet()
+        }
+
+        val key = buildString {
+            append(lang).append('|').append(sortPrefix).append('|')
+            positives.forEach { append(it.area).append(':').append(it.value).append('+') }
+            append('|')
+            negatives.forEach { append(it.area).append(':').append(it.value).append('-') }
+        }
+        val cache = candidateCache?.takeIf { it.key == key && it.path == path }
+            ?: CandidateCache(key, path).also { candidateCache = it }
+
+        val needed = (page - 1) * pageSize + pageSize + 1
+        val deadline = System.currentTimeMillis() + 12_000
+
+        synchronized(cache) {
+            while (cache.matched.size < needed && !cache.eof &&
+                System.currentTimeMillis() < deadline
+            ) {
+                val ids = readCandidateIds(cache) ?: break
+                if (ids.isEmpty()) {
+                    cache.eof = true
+                    break
+                }
+                for ((id, info) in fetchBlockInfos(ids)) {
+                    if (info == null) continue
+                    if (otherTags.any { it !in info.tags }) continue
+                    if (negativeTags.any { it in info.tags }) continue
+                    if (titleSets.any { id !in it }) continue
+                    if (negativeTitleSets.any { id in it }) continue
+                    cache.matched.add(id)
+                    blockCache[id] = info.manga
+                }
+            }
+        }
+
+        val start = (page - 1) * pageSize
+        pendingIds = cache.matched.drop(start).take(pageSize)
+        pendingHasNext = cache.matched.size > start + pageSize || !cache.eof
+        return GET("$ltnUrl/index-all.nozomi", headersBuilder().add("Range", "bytes=0-3").build())
+    }
+
+    private fun readCandidateIds(cache: CandidateCache): List<Int>? {
+        val count = 32
+        val start = cache.offset
+        val end = start + count * 4L - 1
+        val bytes = try {
+            fetchRange(termClient, "$ltnUrl/${cache.path}", start, end)
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        if (bytes.isEmpty()) {
+            cache.eof = true
+            return emptyList()
+        }
+        cache.offset += bytes.size
+        if (bytes.size < count * 4) cache.eof = true
+        return parseNozomiBinary(bytes)
+    }
+
+    private fun fetchBlockInfos(ids: List<Int>): List<Pair<Int, BlockInfo?>> {
+        val pool = Executors.newFixedThreadPool(minOf(ids.size, 5).coerceAtLeast(1))
+        val tasks = ids.map { id ->
+            Callable { id to fetchBlockInfo(id) }
+        }
+        val futures = pool.invokeAll(tasks, 10, TimeUnit.SECONDS)
+        val results = mutableListOf<Pair<Int, BlockInfo?>>()
+        for (future in futures) {
+            if (future.isCancelled) continue
+            runCatching { results.add(future.get()) }
+        }
+        pool.shutdownNow()
+        return results
+    }
+
+    private fun fetchBlockInfo(id: Int): BlockInfo? {
+        val response = try {
+            blockClient.newCall(
+                GET("$ltnUrl/galleryblock/$id.html", headersBuilder().build()),
+            ).execute()
+        } catch (_: Exception) {
+            return null
+        }
+        if (!response.isSuccessful) return null
+        val doc = Jsoup.parse(response.body?.string() ?: return null)
+        return BlockInfo(
+            parseGalleryBlockDoc(id, doc),
+            tagEntries(doc).map { it.english }.toSet(),
+        )
+    }
+
     private fun complexSearch(
         page: Int,
         positives: List<SearchTerm>,
@@ -809,17 +1016,15 @@ class Hitomi : HttpSource() {
 
     private fun idsToMangasPage(ids: List<Int>, hasNext: Boolean): MangasPage {
         if (ids.isEmpty()) return MangasPage(emptyList(), false)
-        val executor = Executors.newFixedThreadPool(minOf(ids.size, 5))
-        val futures = ids.map { id ->
-            executor.submit<SManga> {
-                val blockResp = client.newCall(
-                    GET("$ltnUrl/galleryblock/$id.html", headersBuilder().build()),
-                ).execute()
-                parseGalleryBlock(id, blockResp)
+
+        val missing = ids.filter { !blockCache.containsKey(it) }
+        if (missing.isNotEmpty()) {
+            for ((id, info) in fetchBlockInfos(missing)) {
+                if (info != null) blockCache[id] = info.manga
             }
         }
-        val mangas = futures.mapNotNull { runCatching { it.get() }.getOrNull() }
-        executor.shutdown()
+
+        val mangas = ids.mapNotNull { blockCache.remove(it) }
         return MangasPage(mangas, hasNext)
     }
 
@@ -831,6 +1036,10 @@ class Hitomi : HttpSource() {
 
     private fun parseGalleryBlock(id: Int, response: Response): SManga {
         val doc = Jsoup.parse(response.body!!.string())
+        return parseGalleryBlockDoc(id, doc)
+    }
+
+    private fun parseGalleryBlockDoc(id: Int, doc: Document): SManga {
         return SManga.create().apply {
             url = "/galleries/$id"
             title = doc.selectFirst("h1.lillie a")?.text() ?: "Gallery #$id"
