@@ -2,7 +2,6 @@ package eu.kanade.tachiyomi.extension.zh.hitomi
 
 import android.content.SharedPreferences
 import androidx.preference.EditTextPreference
-import androidx.preference.ListPreference
 import androidx.preference.PreferenceManager
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.network.GET
@@ -173,44 +172,47 @@ class Hitomi : HttpSource(), ConfigurableSource {
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        val context = screen.context
-        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-        prefsRef = prefs
+        // 某些客户端（如 Tachimanga）的扩展设置宿主缺少 AppCompat 主题/资源，
+        // ListPreference 等控件可能直接抛异常导致 500；这里全部用纯文本项并兜底。
+        runCatching {
+            val context = screen.context
+            val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+            prefsRef = prefs
 
-        val edit = EditTextPreference(context).apply {
-            key = BLOCK_KEY
-            title = "屏蔽标签"
-            dialogTitle = "屏蔽标签"
-            dialogMessage = "搜索时自动排除，不会显示在搜索栏。多个用逗号分隔，例如：female:small breasts, male:sole male"
-            summary = prefs.getString(BLOCK_KEY, "").orEmpty().ifBlank { "未设置" }
-            text = prefs.getString(BLOCK_KEY, "").orEmpty()
-            setOnPreferenceChangeListener { _, newValue ->
-                val value = newValue as String
-                prefs.edit().putString(BLOCK_KEY, value).apply()
-                summary = value.ifBlank { "未设置" }
-                true
+            val block = EditTextPreference(context).apply {
+                key = BLOCK_KEY
+                title = "屏蔽标签"
+                dialogTitle = "屏蔽标签"
+                dialogMessage = "搜索时自动排除，不会显示在搜索栏。多个用逗号分隔，例如：female:small breasts, male:sole male"
+                summary = prefs.getString(BLOCK_KEY, "").orEmpty().ifBlank { "未设置" }
+                text = prefs.getString(BLOCK_KEY, "").orEmpty()
+                setOnPreferenceChangeListener { _, newValue ->
+                    val value = newValue as String
+                    prefs.edit().putString(BLOCK_KEY, value).apply()
+                    summary = value.ifBlank { "未设置" }
+                    true
+                }
             }
-        }
-        screen.addPreference(edit)
+            screen.addPreference(block)
 
-        val sortEntries = arrayOf("日期添加", "日期发布", "今日热门", "本周热门", "本月热门", "本年热门")
-        val sort = ListPreference(context).apply {
-            key = SORT_KEY
-            title = "默认排序"
-            entries = sortEntries
-            entryValues = arrayOf("0", "1", "2", "3", "4", "5")
-            val current = prefs.getString(SORT_KEY, "0")?.toIntOrNull() ?: 0
-            value = current.toString()
-            summary = sortEntries.getOrElse(current) { sortEntries[0] }
-            setOnPreferenceChangeListener { _, newValue ->
-                val index = (newValue as String).toIntOrNull() ?: 0
-                prefs.edit().putString(SORT_KEY, index.toString()).apply()
-                memorySort = index
-                summary = sortEntries.getOrElse(index) { sortEntries[0] }
-                true
+            val sort = EditTextPreference(context).apply {
+                key = SORT_KEY
+                title = "默认排序（0-5）"
+                dialogTitle = "默认排序"
+                dialogMessage = "0 日期添加，1 日期发布，2 今日热门，3 本周热门，4 本月热门，5 本年热门"
+                val current = prefs.getString(SORT_KEY, "0") ?: "0"
+                text = current
+                summary = "当前：$current"
+                setOnPreferenceChangeListener { _, newValue ->
+                    val index = (newValue as String).trim().toIntOrNull()?.coerceIn(0, 5) ?: 0
+                    prefs.edit().putString(SORT_KEY, index.toString()).apply()
+                    memorySort = index
+                    summary = "当前：$index"
+                    true
+                }
             }
+            screen.addPreference(sort)
         }
-        screen.addPreference(sort)
     }
 
     // ======================== 搜索 ========================
