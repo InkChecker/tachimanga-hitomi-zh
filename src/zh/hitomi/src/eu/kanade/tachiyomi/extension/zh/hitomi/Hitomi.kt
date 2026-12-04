@@ -154,7 +154,13 @@ class Hitomi : HttpSource(), ConfigurableSource {
         private var memoryBlocklist = ""
 
         @Volatile
+        private var memoryBlocklistSet = false
+
+        @Volatile
         private var memorySort = 0
+
+        @Volatile
+        private var memorySortSet = false
     }
 
     private fun appPrefs(): SharedPreferences? {
@@ -188,6 +194,7 @@ class Hitomi : HttpSource(), ConfigurableSource {
             setOnPreferenceChangeListener { _, newValue ->
                 val value = newValue as String
                 memoryBlocklist = value
+                memoryBlocklistSet = true
                 prefs?.edit()?.putString(BLOCK_KEY, value)?.apply()
                 true
             }
@@ -201,6 +208,7 @@ class Hitomi : HttpSource(), ConfigurableSource {
             setOnPreferenceChangeListener { _, newValue ->
                 val index = (newValue as String).trim().toIntOrNull()?.coerceIn(0, 5) ?: 0
                 memorySort = index
+                memorySortSet = true
                 prefs?.edit()?.putString(SORT_KEY, index.toString())?.apply()
                 true
             }
@@ -232,9 +240,11 @@ class Hitomi : HttpSource(), ConfigurableSource {
         val sortPrefs = appPrefs()
         if (filterSort != 0) {
             memorySort = filterSort
+            memorySortSet = true
             sortPrefs?.edit()?.putString(SORT_KEY, filterSort.toString())?.apply()
         }
-        val configuredSort = sortPrefs?.getString(SORT_KEY, null)?.toIntOrNull() ?: memorySort
+        val storedSort = sortPrefs?.getString(SORT_KEY, null)?.toIntOrNull()
+        val configuredSort = if (memorySortSet) memorySort else storedSort ?: 0
         val sortIndex = if (filterSort != 0) filterSort else configuredSort
         val sortPrefix = when (sortIndex) {
             1 -> "date/published/"
@@ -262,12 +272,15 @@ class Hitomi : HttpSource(), ConfigurableSource {
             val terms = parseTerms(normalized)
             val filterBlock = filters.filterIsInstance<BlockFilter>().firstOrNull()?.state.orEmpty()
             val blockPrefs = appPrefs()
-            val storedBlock = blockPrefs?.let {
-                if (it.contains(BLOCK_KEY)) it.getString(BLOCK_KEY, "") else null
+            val storedBlock = blockPrefs?.getString(BLOCK_KEY, null)
+            val persistentBlock = when {
+                memoryBlocklistSet -> memoryBlocklist
+                !storedBlock.isNullOrBlank() -> storedBlock
+                else -> ""
             }
-            val persistentBlock = storedBlock ?: memoryBlocklist
             if (filterBlock.isNotBlank()) {
                 memoryBlocklist = filterBlock
+                memoryBlocklistSet = true
                 blockPrefs?.edit()?.putString(BLOCK_KEY, filterBlock)?.apply()
             }
             val combinedBlock = listOf(persistentBlock, filterBlock)
@@ -1116,8 +1129,8 @@ class Hitomi : HttpSource(), ConfigurableSource {
                 val term = negatives[index]
                 if (set.isEmpty() && term.area != "title") {
                     val size = urlSize("$ltnUrl/${tagPath(term, "", lang)}")
-                    if (size != null && size > 4) {
-                        // 排除集合没下下来，宁可返回空，也不能把被屏蔽的标签放出来
+                    if (size == null || size > 4) {
+                        // 标签不存在或排除集合没下下来，宁可返回空，也不能把被屏蔽的标签放出来
                         return emptyPageRequest()
                     }
                 }
