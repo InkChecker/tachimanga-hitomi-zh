@@ -16,6 +16,8 @@ import okhttp3.Response
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import okio.ByteString.Companion.decodeBase64
+import java.io.ByteArrayInputStream
 import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -24,6 +26,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 
 class Hitomi : HttpSource() {
 
@@ -508,7 +511,8 @@ class Hitomi : HttpSource() {
     )
 
     private fun extractChipTag(query: String): String? {
-        val inner = chipPattern.find(query)?.groupValues?.get(1)?.trim() ?: return null
+        val normalized = query.replace("%20", " ").replace('+', ' ')
+        val inner = chipPattern.find(normalized)?.groupValues?.get(1)?.trim() ?: return null
         return inner.takeIf { text -> chipPrefixes.any { text.startsWith(it) } }
     }
 
@@ -518,7 +522,7 @@ class Hitomi : HttpSource() {
             var value = token.trim()
             val negative = value.startsWith("-")
             if (negative) value = value.removePrefix("-")
-            value = value.replace('_', ' ').trim()
+            value = value.replace("%20", " ").replace('+', ' ').replace('_', ' ').trim()
             if (value.isEmpty()) return@map SearchTerm(negative, "title", "", false)
 
             if (!value.contains(':')) {
@@ -987,6 +991,10 @@ private object Translations {
         if (data != null) return
         synchronized(this) {
             if (data != null) return
+
+            data = loadBundled()
+            if (data != null) return
+
             val now = System.currentTimeMillis()
             if (now - lastAttempt < 60_000L) return
             lastAttempt = now
@@ -1006,6 +1014,18 @@ private object Translations {
                 } catch (_: Exception) {
                 }
             }
+        }
+    }
+
+    private fun loadBundled(): Map<String, Map<String, String>>? {
+        return try {
+            val compressed = TagData.CHUNKS.joinToString("").decodeBase64() ?: return null
+            val text = GZIPInputStream(ByteArrayInputStream(compressed.toByteArray()))
+                .bufferedReader(Charsets.UTF_8)
+                .use { it.readText() }
+            parse(text)
+        } catch (_: Exception) {
+            null
         }
     }
 
