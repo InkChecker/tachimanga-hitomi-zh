@@ -7,7 +7,6 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import eu.kanade.tachiyomi.source.online.HttpSource
 import okhttp3.Headers
 import okhttp3.OkHttpClient
@@ -289,7 +288,6 @@ class Hitomi : HttpSource() {
                 }
             }
             status = SManga.COMPLETED
-            update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
             thumbnail_url = doc.selectFirst(".dj-img1 img, .cg-img1 img")?.attr("data-src")
                 ?.let { if (it.startsWith("//")) "https:$it" else it }
                 ?.replace("//tn.hitomi.la/", "//tn.gold-usergeneratedcontent.net/")
