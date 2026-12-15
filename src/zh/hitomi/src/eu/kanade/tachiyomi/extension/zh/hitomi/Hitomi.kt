@@ -23,6 +23,7 @@ import org.jsoup.nodes.Document
 import okio.ByteString.Companion.decodeBase64
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.URLEncoder
 import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -328,10 +329,20 @@ class Hitomi : HttpSource(), ConfigurableSource {
                 .distinct()
                 .joinToString(",")
             val blockTerms = parseBlockTerms(combinedBlock)
-            val positives = terms.filter { !it.negative }
-            val negatives = terms.filter { it.negative }.map { it.copy(negative = false) } + blockTerms
+            val languageTerm = terms.firstOrNull { it.area == "language" && !it.negative }
+            val searchLang = languageTerm?.value ?: lang
+            val positives = terms.filter { !it.negative && it !== languageTerm }
+            val negatives = terms.filter { it.negative }
+                .map { it.copy(negative = false) }
+                .filter { it.area != "language" } +
+                blockTerms.filter { it.area != "language" }
 
             if (positives.isEmpty()) {
+                if (languageTerm != null) {
+                    val path = languagePath(languageTerm.value, sortPrefix)
+                    if (!tagExists(path)) return idsPage(emptyList(), false)
+                    return nozomiRequest(path, page)
+                }
                 return idsPage(emptyList(), false)
             }
 
@@ -339,10 +350,10 @@ class Hitomi : HttpSource(), ConfigurableSource {
                 if (positives.size == 2 && negatives.isEmpty() &&
                     positives.all { it.area != "title" }
                 ) {
-                    streamTwoTagSearch(page, positives[0], positives[1], lang, sortPrefix)
+                    streamTwoTagSearch(page, positives[0], positives[1], searchLang, sortPrefix)
                         ?.let { return it }
                 }
-                return complexSearch(page, positives, negatives, lang, sortPrefix)
+                return complexSearch(page, positives, negatives, searchLang, sortPrefix)
             }
 
             val term = positives.first()
@@ -352,9 +363,9 @@ class Hitomi : HttpSource(), ConfigurableSource {
                 return nozomiRequest(path, page)
             }
             if (term.area != "title") {
-                val path = tagPath(term, sortPrefix, lang)
+                val path = tagPath(term, sortPrefix, searchLang)
                 if (tagExists(path)) return nozomiRequest(path, page)
-                val fallback = tagPath(term, "", lang)
+                val fallback = tagPath(term, "", searchLang)
                 if (tagExists(fallback)) return nozomiRequest(fallback, page)
                 return idsPage(emptyList(), false)
             }
@@ -373,7 +384,7 @@ class Hitomi : HttpSource(), ConfigurableSource {
                     val target = minOf(start + pageSize + 1, allIds.size)
                     val deadline = System.currentTimeMillis() + 4_000
 
-                    val popLang = popularLang(lang, q)
+                    val popLang = popularLang(searchLang, q)
                     var cache = getPopularCache("popular/$period-$popLang.nozomi")
                     var matches = fillSortedIds(cache, titleIds, target, deadline)
                     var sortedOk = matches.size >= target || cache.eof
@@ -408,22 +419,22 @@ class Hitomi : HttpSource(), ConfigurableSource {
             }
 
             // galleriesindex 查不到时，退化为按标签路径搜索
-            val rawPath = resolveTagPath(q).removeSuffix("-all.nozomi") + "-$lang.nozomi"
+            val rawPath = resolveTagPath(q).removeSuffix("-all.nozomi") + "-$searchLang.nozomi"
             val path = withSort(rawPath, sortPrefix)
             if (!tagExists(path)) return idsPage(emptyList(), false)
             return nozomiRequest(path, page)
         }
 
         seriesFilter?.state?.takeIf { it.isNotBlank() }?.let {
-            val s = it.trim().lowercase(Locale.ROOT).replace(" ", "%20")
+            val s = encodeSegment(it.trim().lowercase(Locale.ROOT))
             return nozomiRequest("series/$sortPrefix$s-$lang.nozomi", page)
         }
         artistFilter?.state?.takeIf { it.isNotBlank() }?.let {
-            val s = it.trim().lowercase(Locale.ROOT).replace(" ", "%20")
+            val s = encodeSegment(it.trim().lowercase(Locale.ROOT))
             return nozomiRequest("artist/$sortPrefix$s-$lang.nozomi", page)
         }
         characterFilter?.state?.takeIf { it.isNotBlank() }?.let {
-            val s = it.trim().lowercase(Locale.ROOT).replace(" ", "%20")
+            val s = encodeSegment(it.trim().lowercase(Locale.ROOT))
             return nozomiRequest("character/$sortPrefix$s-$lang.nozomi", page)
         }
         typeFilter?.let {
@@ -922,8 +933,22 @@ class Hitomi : HttpSource(), ConfigurableSource {
             .map { it.copy(negative = true) }
     }
 
+    private fun encodeSegment(value: String): String =
+        runCatching { URLEncoder.encode(value, "UTF-8").replace("+", "%20") }
+            .getOrDefault(value.replace(" ", "%20"))
+
+    private fun encodeTagValue(value: String): String {
+        val prefix = when {
+            value.startsWith("female:") -> "female:"
+            value.startsWith("male:") -> "male:"
+            else -> ""
+        }
+        val name = if (prefix.isNotEmpty()) value.removePrefix(prefix) else value
+        return prefix + encodeSegment(name)
+    }
+
     private fun languagePath(language: String, sortPrefix: String): String {
-        val value = language.lowercase(Locale.ROOT).replace(" ", "%20")
+        val value = encodeSegment(language.lowercase(Locale.ROOT))
         return when {
             sortPrefix.startsWith("popular/") ->
                 "popular/${sortPrefix.removePrefix("popular/").removeSuffix("/")}-$value.nozomi"
@@ -933,7 +958,7 @@ class Hitomi : HttpSource(), ConfigurableSource {
     }
 
     private fun tagPath(term: SearchTerm, sortPrefix: String, lang: String): String {
-        val value = term.value.replace(" ", "%20")
+        val value = encodeTagValue(term.value)
         val suffix = "-$lang.nozomi"
         return when (term.area) {
             "series" -> "series/$sortPrefix$value$suffix"
