@@ -2,7 +2,7 @@ package eu.kanade.tachiyomi.extension.zh.hitomi
 
 import android.content.SharedPreferences
 import androidx.preference.EditTextPreference
-import androidx.preference.PreferenceCategory
+import androidx.preference.Preference
 import androidx.preference.PreferenceManager
 import androidx.preference.SwitchPreferenceCompat
 import androidx.preference.PreferenceScreen
@@ -322,89 +322,119 @@ class Hitomi : HttpSource(), ConfigurableSource {
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        // 和禁漫天堂一样：只用 EditTextPreference + setDefaultValue。
-        // 设置构建阶段不调用 PreferenceManager，避免它抛异常导致“无偏好”。
         val context = screen.context
         val prefs = runCatching {
             PreferenceManager.getDefaultSharedPreferences(context)
         }.getOrNull()
         prefsRef = prefs
 
-        val category = PreferenceCategory(context).apply {
-            title = "屏蔽标签列表（关闭开关即不屏蔽）"
-        }
-        val rows = HashMap<String, SwitchPreferenceCompat>()
+        val rows = HashMap<String, Preference>()
 
         fun addRow(tag: String, blocked: Boolean) {
-            val row = SwitchPreferenceCompat(context).apply {
-                title = tag
-                isChecked = blocked
-                setOnPreferenceChangeListener { _, newValue ->
-                    val current = loadBlockEntries(prefs)
-                    current[tag] = newValue as Boolean
-                    saveBlockEntries(current, prefs)
-                    true
+            val switch = runCatching {
+                SwitchPreferenceCompat(context).apply {
+                    title = tag
+                    isChecked = blocked
+                    setOnPreferenceChangeListener { _, newValue ->
+                        val current = loadBlockEntries(prefs)
+                        current[tag] = newValue as Boolean
+                        saveBlockEntries(current, prefs)
+                        true
+                    }
                 }
+            }.getOrNull()
+
+            if (switch != null) {
+                rows[tag] = switch
+                runCatching { screen.addPreference(switch) }
+                return
             }
-            rows[tag] = row
-            category.addPreference(row)
+
+            // 如果宿主不支持 SwitchPreferenceCompat，退化为可点击的 ✓/✗ 行。
+            runCatching {
+                val row = EditTextPreference(context).apply {
+                    title = if (blocked) "✓ $tag" else "✗ $tag"
+                    summary = if (blocked) "已屏蔽，点击取消" else "未屏蔽，点击恢复"
+                    setOnPreferenceClickListener {
+                        val current = loadBlockEntries(prefs)
+                        val next = !(current[tag] ?: blocked)
+                        current[tag] = next
+                        saveBlockEntries(current, prefs)
+                        title = if (next) "✓ $tag" else "✗ $tag"
+                        summary = if (next) "已屏蔽，点击取消" else "未屏蔽，点击恢复"
+                        true
+                    }
+                }
+                rows[tag] = row
+                screen.addPreference(row)
+            }
         }
 
-        EditTextPreference(context).apply {
-            key = "add_blocked_tag"
-            title = "＋ 添加屏蔽标签"
-            summary = "输入标签后点确定，例如 female:yuri"
-            setDefaultValue("")
-            setOnPreferenceChangeListener { pref, newValue ->
-                val tag = (newValue as String).trim()
-                if (tag.isNotEmpty()) {
-                    val current = loadBlockEntries(prefs)
-                    current[tag] = true
-                    saveBlockEntries(current, prefs)
-                    val existing = rows[tag]
-                    if (existing != null) {
-                        existing.isChecked = true
-                    } else {
-                        addRow(tag, true)
+        runCatching {
+            EditTextPreference(context).apply {
+                key = "add_blocked_tag"
+                title = "＋ 添加屏蔽标签"
+                summary = "输入标签后点确定，例如 female:yuri"
+                setDefaultValue("")
+                setOnPreferenceChangeListener { pref, newValue ->
+                    val tag = (newValue as String).trim()
+                    if (tag.isNotEmpty()) {
+                        val current = loadBlockEntries(prefs)
+                        current[tag] = true
+                        saveBlockEntries(current, prefs)
+                        val existing = rows[tag]
+                        if (existing is SwitchPreferenceCompat) {
+                            existing.isChecked = true
+                        } else if (existing != null) {
+                            existing.title = "✓ $tag"
+                            existing.summary = "已屏蔽，点击取消"
+                        } else {
+                            addRow(tag, true)
+                        }
+                        (pref as EditTextPreference).text = ""
                     }
-                    (pref as EditTextPreference).text = ""
+                    true
                 }
-                true
-            }
-        }.let(screen::addPreference)
+            }.let(screen::addPreference)
+        }
 
-        for ((tag, blocked) in loadBlockEntries(prefs)) addRow(tag, blocked)
-        screen.addPreference(category)
+        runCatching {
+            for ((tag, blocked) in loadBlockEntries(prefs)) addRow(tag, blocked)
+        }
 
-        EditTextPreference(context).apply {
-            key = SORT_KEY
-            title = "默认排序（0-5）"
-            summary = "0 日期添加，1 日期发布，2 今日热门，3 本周热门，4 本月热门，5 本年热门"
-            setDefaultValue("0")
-            setOnPreferenceChangeListener { _, newValue ->
-                val index = (newValue as String).trim().toIntOrNull()?.coerceIn(0, 5) ?: 0
-                memorySort = index
-                memorySortSet = true
-                writeState("hitomi_sort.txt", index.toString())
-                prefs?.edit()?.putString(SORT_KEY, index.toString())?.apply()
-                true
-            }
-        }.let(screen::addPreference)
+        runCatching {
+            EditTextPreference(context).apply {
+                key = SORT_KEY
+                title = "默认排序（0-5）"
+                summary = "0 日期添加，1 日期发布，2 今日热门，3 本周热门，4 本月热门，5 本年热门"
+                setDefaultValue("0")
+                setOnPreferenceChangeListener { _, newValue ->
+                    val index = (newValue as String).trim().toIntOrNull()?.coerceIn(0, 5) ?: 0
+                    memorySort = index
+                    memorySortSet = true
+                    writeState("hitomi_sort.txt", index.toString())
+                    prefs?.edit()?.putString(SORT_KEY, index.toString())?.apply()
+                    true
+                }
+            }.let(screen::addPreference)
+        }
 
-        EditTextPreference(context).apply {
-            key = BLACK_KEY
-            title = "作品黑名单"
-            summary = "填作品 ID、链接或标题关键词，多个用逗号分隔；删掉即可恢复"
-            setDefaultValue("")
-            setOnPreferenceChangeListener { _, newValue ->
-                val value = newValue as String
-                memoryMangaBlacklist = value
-                memoryMangaBlacklistSet = true
-                writeState("hitomi_blocked_mangas.txt", value)
-                prefs?.edit()?.putString(BLACK_KEY, value)?.apply()
-                true
-            }
-        }.let(screen::addPreference)
+        runCatching {
+            EditTextPreference(context).apply {
+                key = BLACK_KEY
+                title = "作品黑名单"
+                summary = "填作品 ID、链接或标题关键词，多个用逗号分隔；删掉即可恢复"
+                setDefaultValue("")
+                setOnPreferenceChangeListener { _, newValue ->
+                    val value = newValue as String
+                    memoryMangaBlacklist = value
+                    memoryMangaBlacklistSet = true
+                    writeState("hitomi_blocked_mangas.txt", value)
+                    prefs?.edit()?.putString(BLACK_KEY, value)?.apply()
+                    true
+                }
+            }.let(screen::addPreference)
+        }
     }
 
     // ======================== 搜索 ========================
