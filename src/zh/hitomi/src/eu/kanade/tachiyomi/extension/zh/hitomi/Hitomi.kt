@@ -2,7 +2,9 @@ package eu.kanade.tachiyomi.extension.zh.hitomi
 
 import android.content.SharedPreferences
 import androidx.preference.EditTextPreference
+import androidx.preference.PreferenceCategory
 import androidx.preference.PreferenceManager
+import androidx.preference.SwitchPreferenceCompat
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.ConfigurableSource
@@ -147,8 +149,15 @@ class Hitomi : HttpSource(), ConfigurableSource {
 
     companion object {
         private const val BLOCK_KEY = "blocked_tags"
+        private const val BLOCK_ENTRIES_KEY = "blocked_tag_entries"
         private const val SORT_KEY = "default_sort"
         private const val BLACK_KEY = "blocked_mangas"
+
+        @Volatile
+        private var memoryBlockEntries = ""
+
+        @Volatile
+        private var memoryBlockEntriesSet = false
 
         @Volatile
         private var memoryMangaBlacklist = ""
@@ -270,6 +279,48 @@ class Hitomi : HttpSource(), ConfigurableSource {
         return prefs
     }
 
+    private fun loadBlockEntries(prefs: SharedPreferences?): LinkedHashMap<String, Boolean> {
+        val map = LinkedHashMap<String, Boolean>()
+        val raw = when {
+            memoryBlockEntriesSet -> memoryBlockEntries
+            else -> {
+                val stored = prefs?.getString(BLOCK_ENTRIES_KEY, null)
+                if (!stored.isNullOrBlank()) stored else readState("hitomi_block_entries.txt")
+            }
+        }
+        if (raw.isNotBlank()) {
+            for (line in raw.split("\n", "\r")) {
+                val parts = line.split("\t")
+                val tag = parts.getOrNull(0)?.trim().orEmpty()
+                if (tag.isEmpty()) continue
+                map[tag] = parts.getOrNull(1)?.trim() != "0"
+            }
+        }
+        if (map.isEmpty()) {
+            val old = prefs?.getString(BLOCK_KEY, null)?.takeIf { it.isNotBlank() }
+                ?: readState("hitomi_block.txt")
+            for (tag in old.split(",", "，", "\n", "\r")) {
+                val t = tag.trim()
+                if (t.isNotEmpty()) map[t] = true
+            }
+        }
+        return map
+    }
+
+    private fun saveBlockEntries(entries: Map<String, Boolean>, prefs: SharedPreferences?) {
+        val raw = entries.entries.joinToString("\n") { "${it.key}\t${if (it.value) "1" else "0"}" }
+        memoryBlockEntries = raw
+        memoryBlockEntriesSet = true
+        writeState("hitomi_block_entries.txt", raw)
+        prefs?.edit()?.putString(BLOCK_ENTRIES_KEY, raw)?.apply()
+
+        val effective = entries.filterValues { it }.keys.joinToString(", ")
+        memoryBlocklist = effective
+        memoryBlocklistSet = true
+        writeState("hitomi_block.txt", effective)
+        prefs?.edit()?.putString(BLOCK_KEY, effective)?.apply()
+    }
+
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         // 和禁漫天堂一样：只用 EditTextPreference + setDefaultValue。
         // 设置构建阶段不调用 PreferenceManager，避免它抛异常导致“无偏好”。
@@ -279,20 +330,51 @@ class Hitomi : HttpSource(), ConfigurableSource {
         }.getOrNull()
         prefsRef = prefs
 
+        val category = PreferenceCategory(context).apply {
+            title = "屏蔽标签列表（关闭开关即不屏蔽）"
+        }
+        val rows = HashMap<String, SwitchPreferenceCompat>()
+
+        fun addRow(tag: String, blocked: Boolean) {
+            val row = SwitchPreferenceCompat(context).apply {
+                title = tag
+                isChecked = blocked
+                setOnPreferenceChangeListener { _, newValue ->
+                    val current = loadBlockEntries(prefs)
+                    current[tag] = newValue as Boolean
+                    saveBlockEntries(current, prefs)
+                    true
+                }
+            }
+            rows[tag] = row
+            category.addPreference(row)
+        }
+
         EditTextPreference(context).apply {
-            key = BLOCK_KEY
-            title = "屏蔽标签"
-            summary = "多个用逗号分隔，例如 female:small breasts, male:sole male"
+            key = "add_blocked_tag"
+            title = "＋ 添加屏蔽标签"
+            summary = "输入标签后点确定，例如 female:yuri"
             setDefaultValue("")
-            setOnPreferenceChangeListener { _, newValue ->
-                val value = newValue as String
-                memoryBlocklist = value
-                memoryBlocklistSet = true
-                writeState("hitomi_block.txt", value)
-                prefs?.edit()?.putString(BLOCK_KEY, value)?.apply()
+            setOnPreferenceChangeListener { pref, newValue ->
+                val tag = (newValue as String).trim()
+                if (tag.isNotEmpty()) {
+                    val current = loadBlockEntries(prefs)
+                    current[tag] = true
+                    saveBlockEntries(current, prefs)
+                    val existing = rows[tag]
+                    if (existing != null) {
+                        existing.isChecked = true
+                    } else {
+                        addRow(tag, true)
+                    }
+                    (pref as EditTextPreference).text = ""
+                }
                 true
             }
         }.let(screen::addPreference)
+
+        for ((tag, blocked) in loadBlockEntries(prefs)) addRow(tag, blocked)
+        screen.addPreference(category)
 
         EditTextPreference(context).apply {
             key = SORT_KEY
@@ -380,11 +462,6 @@ class Hitomi : HttpSource(), ConfigurableSource {
                 !storedBlock.isNullOrBlank() -> storedBlock
                 fileBlock.isNotBlank() -> fileBlock
                 else -> ""
-            }
-            if (filterBlock.isNotBlank()) {
-                memoryBlocklist = filterBlock
-                memoryBlocklistSet = true
-                blockPrefs?.edit()?.putString(BLOCK_KEY, filterBlock)?.apply()
             }
             val combinedBlock = listOf(persistentBlock, filterBlock)
                 .filter { it.isNotBlank() }
