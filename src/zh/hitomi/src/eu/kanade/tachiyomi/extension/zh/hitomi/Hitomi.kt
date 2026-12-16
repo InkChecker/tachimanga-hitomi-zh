@@ -148,6 +148,13 @@ class Hitomi : HttpSource(), ConfigurableSource {
     companion object {
         private const val BLOCK_KEY = "blocked_tags"
         private const val SORT_KEY = "default_sort"
+        private const val BLACK_KEY = "blocked_mangas"
+
+        @Volatile
+        private var memoryMangaBlacklist = ""
+
+        @Volatile
+        private var memoryMangaBlacklistSet = false
 
         @Volatile
         private var prefsRef: SharedPreferences? = null
@@ -190,6 +197,46 @@ class Hitomi : HttpSource(), ConfigurableSource {
         if (stored != null) return stored.coerceIn(0, 5)
         val fromFile = readState("hitomi_sort.txt").trim().toIntOrNull() ?: 0
         return fromFile.coerceIn(0, 5)
+    }
+
+    private data class MangaBlacklist(val ids: Set<String>, val titles: List<String>)
+
+    private fun mangaBlacklistRules(): MangaBlacklist {
+        val raw = when {
+            memoryMangaBlacklistSet -> memoryMangaBlacklist
+            else -> {
+                val stored = appPrefs()?.getString(BLACK_KEY, null)
+                if (!stored.isNullOrBlank()) stored else readState("hitomi_blocked_mangas.txt")
+            }
+        }
+        if (raw.isBlank()) return MangaBlacklist(emptySet(), emptyList())
+
+        val ids = HashSet<String>()
+        val titles = ArrayList<String>()
+        for (part in raw.split(",", "，", "\n", "\r")) {
+            val rule = part.trim()
+            if (rule.isEmpty()) continue
+            val galleryId = when {
+                rule.contains("/galleries/") -> rule.substringAfter("/galleries/").takeWhile { it.isDigit() }
+                rule.contains("/reader/") -> rule.substringAfter("/reader/").takeWhile { it.isDigit() }
+                rule.all { it.isDigit() } -> rule
+                else -> ""
+            }
+            if (galleryId.isNotEmpty()) {
+                ids.add(galleryId)
+            } else {
+                titles.add(rule.lowercase(Locale.ROOT))
+            }
+        }
+        return MangaBlacklist(ids, titles)
+    }
+
+    private fun isBlockedManga(manga: SManga, rules: MangaBlacklist): Boolean {
+        if (rules.ids.isEmpty() && rules.titles.isEmpty()) return false
+        val id = manga.url.substringAfterLast('/').filter { it.isDigit() }
+        if (id.isNotEmpty() && id in rules.ids) return true
+        val title = manga.title.lowercase(Locale.ROOT)
+        return rules.titles.any { title.contains(it) }
     }
 
     private fun appContext(): android.content.Context? {
@@ -258,6 +305,21 @@ class Hitomi : HttpSource(), ConfigurableSource {
                 memorySortSet = true
                 writeState("hitomi_sort.txt", index.toString())
                 prefs?.edit()?.putString(SORT_KEY, index.toString())?.apply()
+                true
+            }
+        }.let(screen::addPreference)
+
+        EditTextPreference(context).apply {
+            key = BLACK_KEY
+            title = "作品黑名单"
+            summary = "填作品 ID、链接或标题关键词，多个用逗号分隔；删掉即可恢复"
+            setDefaultValue("")
+            setOnPreferenceChangeListener { _, newValue ->
+                val value = newValue as String
+                memoryMangaBlacklist = value
+                memoryMangaBlacklistSet = true
+                writeState("hitomi_blocked_mangas.txt", value)
+                prefs?.edit()?.putString(BLACK_KEY, value)?.apply()
                 true
             }
         }.let(screen::addPreference)
@@ -1331,7 +1393,9 @@ class Hitomi : HttpSource(), ConfigurableSource {
             }
         }
 
+        val rules = mangaBlacklistRules()
         val mangas = ids.mapNotNull { blockCache.remove(it) }
+            .filter { !isBlockedManga(it, rules) }
         return MangasPage(mangas, hasNext)
     }
 
