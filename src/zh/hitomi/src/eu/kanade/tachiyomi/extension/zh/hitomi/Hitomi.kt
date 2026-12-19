@@ -165,6 +165,8 @@ class Hitomi : HttpSource(), ConfigurableSource {
         @Volatile
         private var memoryMangaBlacklistSet = false
 
+        private val recentLock = Any()
+
         @Volatile
         private var prefsRef: SharedPreferences? = null
 
@@ -210,14 +212,69 @@ class Hitomi : HttpSource(), ConfigurableSource {
 
     private data class MangaBlacklist(val ids: Set<String>, val titles: List<String>)
 
-    private fun mangaBlacklistRules(): MangaBlacklist {
-        val raw = when {
-            memoryMangaBlacklistSet -> memoryMangaBlacklist
-            else -> {
-                val stored = appPrefs()?.getString(BLACK_KEY, null)
-                if (!stored.isNullOrBlank()) stored else readState("hitomi_blocked_mangas.txt")
-            }
+    private fun workBlacklistRaw(prefs: SharedPreferences?): String = when {
+        memoryMangaBlacklistSet -> memoryMangaBlacklist
+        else -> {
+            val stored = prefs?.getString(BLACK_KEY, null)
+            if (!stored.isNullOrBlank()) stored else readState("hitomi_blocked_mangas.txt")
         }
+    }
+
+    private fun saveWorkBlacklistRaw(raw: String, prefs: SharedPreferences?) {
+        memoryMangaBlacklist = raw
+        memoryMangaBlacklistSet = true
+        writeState("hitomi_blocked_mangas.txt", raw)
+        prefs?.edit()?.putString(BLACK_KEY, raw)?.apply()
+    }
+
+    private fun tokenGalleryId(token: String): String = when {
+        token.contains("/galleries/") -> token.substringAfter("/galleries/").takeWhile { it.isDigit() }
+        token.contains("/reader/") -> token.substringAfter("/reader/").takeWhile { it.isDigit() }
+        token.all { it.isDigit() } -> token
+        else -> ""
+    }
+
+    private fun isWorkIdBlocked(id: String, prefs: SharedPreferences?): Boolean =
+        workBlacklistRaw(prefs).split(",", "，", "\n", "\r")
+            .any { tokenGalleryId(it.trim()) == id }
+
+    private fun toggleWorkBlock(id: String, block: Boolean, prefs: SharedPreferences?) {
+        val tokens = workBlacklistRaw(prefs)
+            .split(",", "，", "\n", "\r")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toMutableList()
+        tokens.removeAll { tokenGalleryId(it) == id }
+        if (block) tokens.add(id)
+        saveWorkBlacklistRaw(tokens.joinToString(", "), prefs)
+    }
+
+    private fun loadRecentWorks(): List<Pair<String, String>> {
+        val raw = readState("hitomi_recent_works.txt")
+        if (raw.isBlank()) return emptyList()
+        return raw.split("\n", "\r").mapNotNull { line ->
+            val parts = line.split("\t")
+            val id = parts.getOrNull(0)?.trim().orEmpty()
+            if (id.isEmpty()) null else id to (parts.getOrNull(1)?.trim().orEmpty())
+        }
+    }
+
+    private fun recordRecentWork(id: String, title: String) {
+        if (id.isBlank()) return
+        synchronized(recentLock) {
+            val entries = loadRecentWorks().toMutableList()
+            entries.removeAll { it.first == id }
+            val cleanTitle = title.replace("\t", " ").replace("\n", " ").trim()
+            entries.add(0, id to cleanTitle)
+            writeState(
+                "hitomi_recent_works.txt",
+                entries.take(15).joinToString("\n") { "${it.first}\t${it.second}" },
+            )
+        }
+    }
+
+    private fun mangaBlacklistRules(): MangaBlacklist {
+        val raw = workBlacklistRaw(appPrefs())
         if (raw.isBlank()) return MangaBlacklist(emptySet(), emptyList())
 
         val ids = HashSet<String>()
@@ -225,12 +282,7 @@ class Hitomi : HttpSource(), ConfigurableSource {
         for (part in raw.split(",", "，", "\n", "\r")) {
             val rule = part.trim()
             if (rule.isEmpty()) continue
-            val galleryId = when {
-                rule.contains("/galleries/") -> rule.substringAfter("/galleries/").takeWhile { it.isDigit() }
-                rule.contains("/reader/") -> rule.substringAfter("/reader/").takeWhile { it.isDigit() }
-                rule.all { it.isDigit() } -> rule
-                else -> ""
-            }
+            val galleryId = tokenGalleryId(rule)
             if (galleryId.isNotEmpty()) {
                 ids.add(galleryId)
             } else {
@@ -370,6 +422,39 @@ class Hitomi : HttpSource(), ConfigurableSource {
             }
         }
 
+        fun addWorkRow(id: String, title: String) {
+            val blocked = isWorkIdBlocked(id, prefs)
+            val label = "${title.ifBlank { "未命名" }.take(40)}（ID $id）"
+            val switch = runCatching {
+                SwitchPreferenceCompat(context).apply {
+                    this.title = label
+                    summary = "最近浏览：开=拉黑，关=恢复"
+                    isChecked = blocked
+                    setOnPreferenceChangeListener { _, newValue ->
+                        toggleWorkBlock(id, newValue as Boolean, prefs)
+                        true
+                    }
+                }
+            }.getOrNull()
+            if (switch != null) {
+                runCatching { screen.addPreference(switch) }
+                return
+            }
+            runCatching {
+                val row = EditTextPreference(context).apply {
+                    this.title = if (blocked) "✓ $label" else "✗ $label"
+                    summary = "最近浏览：点击切换黑名单"
+                    setOnPreferenceClickListener {
+                        val next = !isWorkIdBlocked(id, prefs)
+                        toggleWorkBlock(id, next, prefs)
+                        this.title = if (next) "✓ $label" else "✗ $label"
+                        true
+                    }
+                }
+                screen.addPreference(row)
+            }
+        }
+
         runCatching {
             EditTextPreference(context).apply {
                 key = "add_blocked_tag"
@@ -403,6 +488,10 @@ class Hitomi : HttpSource(), ConfigurableSource {
         }
 
         runCatching {
+            for ((id, title) in loadRecentWorks()) addWorkRow(id, title)
+        }
+
+        runCatching {
             EditTextPreference(context).apply {
                 key = SORT_KEY
                 title = "默认排序（0-5）"
@@ -426,11 +515,7 @@ class Hitomi : HttpSource(), ConfigurableSource {
                 summary = "填作品 ID、链接或标题关键词，多个用逗号分隔；删掉即可恢复"
                 setDefaultValue("")
                 setOnPreferenceChangeListener { _, newValue ->
-                    val value = newValue as String
-                    memoryMangaBlacklist = value
-                    memoryMangaBlacklistSet = true
-                    writeState("hitomi_blocked_mangas.txt", value)
-                    prefs?.edit()?.putString(BLACK_KEY, value)?.apply()
+                    saveWorkBlacklistRaw(newValue as String, prefs)
                     true
                 }
             }.let(screen::addPreference)
@@ -647,11 +732,13 @@ class Hitomi : HttpSource(), ConfigurableSource {
         val doc = Jsoup.parse(response.body!!.string())
         val href = doc.selectFirst("h1.lillie a")?.attr("href") ?: ""
         val id = href.substringAfterLast('-').removeSuffix(".html")
+        val titleText = doc.selectFirst("h1.lillie a")?.text() ?: "Unknown"
+        recordRecentWork(id, titleText)
         val blockEntries = tagEntries(doc)
         val extraEntries = fetchGalleryJson(id)?.let { jsonEntries(it) }.orEmpty()
         val entries = (blockEntries + extraEntries).distinctBy { it.english }
         return SManga.create().apply {
-            title = doc.selectFirst("h1.lillie a")?.text() ?: "Unknown"
+            title = titleText
             url = "/galleries/$id"
             artist = doc.select(".artist-list li a").joinToString { it.text() }
             author = artist
@@ -1583,14 +1670,9 @@ class Hitomi : HttpSource(), ConfigurableSource {
         val s = ggS(hash)
         val m = if (s in gg.mCases) 1 - gg.oDefault else gg.oDefault
         val path = "${gg.b}$s/$hash"
-        return when {
-            hasWebp -> "https://w${1 + m}.gold-usergeneratedcontent.net/$path.webp"
-            hasAvif -> "https://a${1 + m}.gold-usergeneratedcontent.net/$path.avif"
-            else -> {
-                val ext = name.substringAfterLast('.', "jpg")
-                "https://${(97 + m).toChar()}a.hitomi.la/images/$path.$ext"
-            }
-        }
+        // 动画图（GIF）的 WebP 是动画 WebP（VP8X/ANIM），Tachimanga 能播；
+        // AVIF 虽是 avis 动画，但它的阅读器通常只显示首帧。
+        return "https://w${1 + m}.gold-usergeneratedcontent.net/$path.webp"
     }
 
     // ======================== 文字搜索的 B 树 ========================
