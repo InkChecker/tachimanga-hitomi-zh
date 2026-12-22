@@ -64,7 +64,7 @@ jobs:
         env:
           REPO: ${{ github.repository }}
           KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
-          HANIME_VERSION_CODE: '2'
+          HANIME_VERSION_CODE: '3'
         run: python3 scripts/make_index.py
 
       - name: Upload artifact

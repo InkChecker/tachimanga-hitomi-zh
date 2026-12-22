@@ -101,6 +101,16 @@ class Hanime1 : HttpSource(), ConfigurableSource {
     private fun requestHeaders(): Headers = headersBuilder()
         .set("Referer", "${siteUrl()}/")
         .set("Origin", siteUrl())
+        .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
+        .set("Accept-Language", "zh-TW,zh;q=0.9,en;q=0.8")
+        .set("sec-ch-ua", "\"Chromium\";v=\"124\", \"Google Chrome\";v=\"124\", \"Not-A.Brand\";v=\"99\"")
+        .set("sec-ch-ua-mobile", "?0")
+        .set("sec-ch-ua-platform", "\"Windows\"")
+        .set("Sec-Fetch-Dest", "document")
+        .set("Sec-Fetch-Mode", "navigate")
+        .set("Sec-Fetch-Site", "same-origin")
+        .set("Sec-Fetch-User", "?1")
+        .set("Upgrade-Insecure-Requests", "1")
         .build()
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
@@ -119,7 +129,7 @@ class Hanime1 : HttpSource(), ConfigurableSource {
             EditTextPreference(context).apply {
                 key = DOMAIN_KEY
                 title = "站点域名"
-                summary = "默认 https://hanimeone.me（漫画站）；hanime1.me 现在只有视频"
+                summary = "默认 https://hanimeone.me（漫画站）；需代理。若遇 Cloudflare 验证，在源页面点右上角地球图标完成验证后再刷新"
                 setDefaultValue(baseUrl)
                 setOnPreferenceChangeListener { _, newValue ->
                     val value = (newValue as String).trim()
