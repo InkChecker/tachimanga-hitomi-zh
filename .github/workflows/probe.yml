@@ -2,18 +2,31 @@ name: Probe Hanime domains
 on:
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
       - name: Probe domains
         run: |
-          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-          for u in https://hanimeone.me/comics https://hanime1.me/comics https://hanime1.com/comics https://javchu.com/comics https://hanime169.net/comics https://www.hanime169.net/comics; do
-            echo "===== $u"
-            curl -sS -L --max-time 25 -A "$UA" -o /tmp/page.html -w 'code=%{http_code} ip=%{remote_ip} final=%{url_effective} size=%{size_download} type=%{content_type}\n' "$u" || true
-            echo "TITLE: $(grep -o '<title>[^<]*</title>' /tmp/page.html | head -1)"
-            echo "MATCH: $(grep -c -e 'comic-rows-videos-div' -e '發燒漫畫' -e '最新上傳' -e 'Just a moment' /tmp/page.html || true)"
-            head -c 200 /tmp/page.html | tr '\n\r' '  '; echo
-          done
+          {
+            UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            for u in https://hanimeone.me/comics https://hanime1.me/comics https://hanime1.com/comics https://javchu.com/comics https://hanime169.net/comics https://www.hanime169.net/comics; do
+              echo "===== $u"
+              rm -f /tmp/page.html
+              curl -sS -L --max-time 25 -A "$UA" -o /tmp/page.html -w 'code=%{http_code} ip=%{remote_ip} final=%{url_effective} size=%{size_download} type=%{content_type}\n' "$u" || true
+              echo "TITLE: $(grep -o '<title>[^<]*</title>' /tmp/page.html | head -1)"
+              echo "MATCH: $(grep -c -e 'comic-rows-videos-div' -e '發燒漫畫' -e '最新上傳' -e 'Just a moment' /tmp/page.html || true)"
+              head -c 200 /tmp/page.html | tr '\n\r' '  '; echo
+            done
+          } > /tmp/result.txt 2>&1
+      - name: Publish result
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          B64=$(base64 -w0 /tmp/result.txt)
+          if SHA=$(gh api "repos/${{ github.repository }}/contents/probe-result.txt" --jq .sha 2>/dev/null); then
+            gh api --method PUT "repos/${{ github.repository }}/contents/probe-result.txt" -f message="probe result" -f content="$B64" -f sha="$SHA" >/dev/null
+          else
+            gh api --method PUT "repos/${{ github.repository }}/contents/probe-result.txt" -f message="probe result" -f content="$B64" >/dev/null
+          fi
