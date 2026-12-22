@@ -1,7 +1,7 @@
 ext {
     extName = 'Hanime1.me'
     extClass = '.Hanime1'
-    extVersionCode = 1
+    extVersionCode = 2
     pkgNameSuffix = 'zh.hanimeone'
     nsfw = 1
 }
