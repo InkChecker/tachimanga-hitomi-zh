@@ -10,23 +10,20 @@ jobs:
       - name: Probe domains
         run: |
           {
-            DESK='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-            probe() {
-              echo "===== $1"
-              rm -f /tmp/page.html /tmp/hdr.txt
-              curl -sS -L --max-time 25 -A "$DESK" -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' -H 'Accept-Language: zh-TW,zh;q=0.9' -D /tmp/hdr.txt -o /tmp/page.html -w 'code=%{http_code} ip=%{remote_ip} final=%{url_effective} size=%{size_download}\n' "$1" || true
-              grep -iE '^(HTTP/|server:|cf-mitigated:|cf-ray:|location:|content-type:)' /tmp/hdr.txt | tr -d '\r'
-              echo "TITLE: $(grep -o '<title>[^<]*</title>' /tmp/page.html | head -1)"
-              for sel in 'comic-rows-videos-div' '發燒漫畫' '最新上傳' 'comics-metadata-top-row' 'current-page-image' 'data-prefix' 'comics-search-tag-top-row' 'hanimeone'; do
-                n=$(grep -o "$sel" /tmp/page.html 2>/dev/null | wc -l); echo "HAS $sel=$n"
-              done
-              echo "LINKS:"; grep -oE 'href="[^"]+"' /tmp/page.html 2>/dev/null | sort -u | head -40
-              echo "BODY:"; head -c 600 /tmp/page.html 2>/dev/null | tr '\n\r' '  '; echo
-            }
-            probe 'https://1hani.me/'
-            probe 'https://1hani.me/comics'
-            probe 'https://1hani.me/comic/134422'
-            probe 'https://1hani.me/comics/search?query=test&page=1'
+            UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            curl -sS -L --max-time 30 -A "$UA" -o /tmp/home.html -w 'home code=%{http_code} size=%{size_download}\n' 'https://1hani.me/' || true
+            echo '--- occurrences'
+            for k in comic 漫畫 漫画 manga hanimeone hanime1 '1hani'; do echo "$k=$(grep -oi "$k" /tmp/home.html | wc -l)"; done
+            echo '--- hrefs with comic/manga or containing 漫畫 context'
+            grep -oE 'href="[^"]*(comic|manga)[^"]*"' /tmp/home.html | sort -u | head -30
+            echo '--- lines mentioning 漫畫/comic/hanimeone (first 20)'
+            grep -oiE '.{0,100}(漫畫|漫画|comic|hanimeone).{0,100}' /tmp/home.html | head -20
+            echo '--- nav links all (filtered)'
+            grep -oE 'href="[^"]+"' /tmp/home.html | sort -u | grep -viE '123av|24av|91porn|pornbest|141jj|css|preview|genre=|query=' | head -60
+            echo '--- try paths'
+            for p in comics comic manga hanime comics/ books book; do
+              code=$(curl -sS -L --max-time 15 -A "$UA" -o /dev/null -w '%{http_code}' "https://1hani.me/$p" || echo ERR); echo "/$p -> $code"
+            done
           } > /tmp/result.txt 2>&1
       - name: Publish result
         env:
