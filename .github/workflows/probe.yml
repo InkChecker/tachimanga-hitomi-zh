@@ -1,0 +1,19 @@
+name: Probe Hanime domains
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe domains
+        run: |
+          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          for u in https://hanimeone.me/comics https://hanime1.me/comics https://hanime1.com/comics https://javchu.com/comics https://hanime169.net/comics https://www.hanime169.net/comics; do
+            echo "===== $u"
+            curl -sS -L --max-time 25 -A "$UA" -o /tmp/page.html -w 'code=%{http_code} ip=%{remote_ip} final=%{url_effective} size=%{size_download} type=%{content_type}\n' "$u" || true
+            echo "TITLE: $(grep -o '<title>[^<]*</title>' /tmp/page.html | head -1)"
+            echo "MATCH: $(grep -c -e 'comic-rows-videos-div' -e '發燒漫畫' -e '最新上傳' -e 'Just a moment' /tmp/page.html || true)"
+            head -c 200 /tmp/page.html | tr '\n\r' '  '; echo
+          done
