@@ -1,0 +1,40 @@
+name: Probe Hanime domains
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe domains
+        run: |
+          {
+            DESK='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            probe() {
+              echo "===== $1"
+              rm -f /tmp/page.html /tmp/hdr.txt
+              curl -sS -L --max-time 25 -A "$DESK" -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' -H 'Accept-Language: zh-TW,zh;q=0.9' -D /tmp/hdr.txt -o /tmp/page.html -w 'code=%{http_code} ip=%{remote_ip} final=%{url_effective} size=%{size_download}\n' "$1" || true
+              grep -iE '^(HTTP/|server:|cf-mitigated:|cf-ray:|location:|content-type:)' /tmp/hdr.txt | tr -d '\r'
+              echo "TITLE: $(grep -o '<title>[^<]*</title>' /tmp/page.html | head -1)"
+              for sel in 'comic-rows-videos-div' '發燒漫畫' '最新上傳' 'comics-metadata-top-row' 'current-page-image' 'data-prefix' 'comics-search-tag-top-row' 'hanimeone'; do
+                n=$(grep -o "$sel" /tmp/page.html 2>/dev/null | wc -l); echo "HAS $sel=$n"
+              done
+              echo "LINKS:"; grep -oE 'href="[^"]+"' /tmp/page.html 2>/dev/null | sort -u | head -40
+              echo "BODY:"; head -c 600 /tmp/page.html 2>/dev/null | tr '\n\r' '  '; echo
+            }
+            probe 'https://1hani.me/'
+            probe 'https://1hani.me/comics'
+            probe 'https://1hani.me/comic/134422'
+            probe 'https://1hani.me/comics/search?query=test&page=1'
+          } > /tmp/result.txt 2>&1
+      - name: Publish result
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          B64=$(base64 -w0 /tmp/result.txt)
+          if SHA=$(gh api "repos/${{ github.repository }}/contents/probe-result.txt" --jq .sha 2>/dev/null); then
+            gh api --method PUT "repos/${{ github.repository }}/contents/probe-result.txt" -f message="probe result" -f content="$B64" -f sha="$SHA" >/dev/null
+          else
+            gh api --method PUT "repos/${{ github.repository }}/contents/probe-result.txt" -f message="probe result" -f content="$B64" >/dev/null
+          fi
