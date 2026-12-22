@@ -1,4 +1,4 @@
-package eu.kanade.tachiyomi.extension.zh.hanime1
+package eu.kanade.tachiyomi.extension.zh.hanimeone
 
 import eu.kanade.tachiyomi.source.model.Filter
 
