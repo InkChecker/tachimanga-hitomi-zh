@@ -123,6 +123,8 @@ class Hitomi : HttpSource(), ConfigurableSource {
 
     private val blockCache = java.util.concurrent.ConcurrentHashMap<Int, SManga>()
 
+    private val pageCountCache = java.util.concurrent.ConcurrentHashMap<Int, Int>()
+
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .add("Referer", baseUrl)
         .add("Origin", baseUrl)
@@ -150,6 +152,9 @@ class Hitomi : HttpSource(), ConfigurableSource {
     companion object {
         private const val BLOCK_KEY = "blocked_tags"
         private const val BLOCK_ENTRIES_KEY = "blocked_tag_entries"
+        private const val BLOCK_ENABLED_KEY = "blocklist_enabled"
+        private const val MIN_PAGES_KEY = "min_pages"
+        private const val MAX_PAGES_KEY = "max_pages"
         private const val SORT_KEY = "default_sort"
         private const val BLACK_KEY = "blocked_mangas"
 
@@ -164,6 +169,24 @@ class Hitomi : HttpSource(), ConfigurableSource {
 
         @Volatile
         private var memoryMangaBlacklistSet = false
+
+        @Volatile
+        private var memoryBlockEnabled = true
+
+        @Volatile
+        private var memoryBlockEnabledSet = false
+
+        @Volatile
+        private var memoryMinPages = 0
+
+        @Volatile
+        private var memoryMinPagesSet = false
+
+        @Volatile
+        private var memoryMaxPages = 0
+
+        @Volatile
+        private var memoryMaxPagesSet = false
 
         private val recentLock = Any()
 
@@ -359,6 +382,85 @@ class Hitomi : HttpSource(), ConfigurableSource {
         return map
     }
 
+    private fun isBlocklistEnabled(prefs: SharedPreferences?): Boolean {
+        if (memoryBlockEnabledSet) return memoryBlockEnabled
+        val stored = if (prefs?.contains(BLOCK_ENABLED_KEY) == true) {
+            prefs.getBoolean(BLOCK_ENABLED_KEY, true)
+        } else {
+            null
+        }
+        if (stored != null) return stored
+        val fromFile = readState("hitomi_block_enabled.txt").trim()
+        return fromFile != "0" && !fromFile.equals("false", ignoreCase = true)
+    }
+
+    private fun setBlocklistEnabled(enabled: Boolean, prefs: SharedPreferences?) {
+        memoryBlockEnabled = enabled
+        memoryBlockEnabledSet = true
+        writeState("hitomi_block_enabled.txt", if (enabled) "1" else "0")
+        prefs?.edit()?.putBoolean(BLOCK_ENABLED_KEY, enabled)?.apply()
+    }
+
+    private fun readIntSetting(
+        key: String,
+        file: String,
+        memory: Int,
+        memorySet: Boolean,
+        prefs: SharedPreferences?,
+    ): Int {
+        if (memorySet) return memory
+        val stored = prefs?.getString(key, null)?.trim()?.toIntOrNull()
+        if (stored != null) return stored
+        return readState(file).trim().toIntOrNull() ?: 0
+    }
+
+    private fun pageRange(prefs: SharedPreferences?): Pair<Int, Int> {
+        val min = readIntSetting(
+            MIN_PAGES_KEY,
+            "hitomi_min_pages.txt",
+            memoryMinPages,
+            memoryMinPagesSet,
+            prefs,
+        ).coerceAtLeast(0)
+        val max = readIntSetting(
+            MAX_PAGES_KEY,
+            "hitomi_max_pages.txt",
+            memoryMaxPages,
+            memoryMaxPagesSet,
+            prefs,
+        ).coerceAtLeast(0)
+        return if (max > 0 && min > max) max to min else min to max
+    }
+
+    private fun fetchPageCount(id: Int): Int? {
+        return try {
+            val response = blockClient.newCall(
+                GET("$ltnUrl/galleries/$id.js", headersBuilder().build()),
+            ).execute()
+            if (!response.isSuccessful) return null
+            val obj = parseGalleryJs(response.body?.string() ?: return null)
+            obj.optJSONArray("files")?.length()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun fetchPageCounts(ids: List<Int>) {
+        val missing = ids.filter { !pageCountCache.containsKey(it) }
+        if (missing.isEmpty()) return
+        val pool = Executors.newFixedThreadPool(minOf(missing.size, 5).coerceAtLeast(1))
+        val tasks = missing.map { id -> Callable { id to fetchPageCount(id) } }
+        val futures = pool.invokeAll(tasks, 15, TimeUnit.SECONDS)
+        for (future in futures) {
+            if (future.isCancelled) continue
+            runCatching {
+                val (id, count) = future.get()
+                if (count != null && count >= 0) pageCountCache[id] = count
+            }
+        }
+        pool.shutdownNow()
+    }
+
     private fun saveBlockEntries(entries: Map<String, Boolean>, prefs: SharedPreferences?) {
         val raw = entries.entries.joinToString("\n") { "${it.key}\t${if (it.value) "1" else "0"}" }
         memoryBlockEntries = raw
@@ -418,6 +520,36 @@ class Hitomi : HttpSource(), ConfigurableSource {
                     }
                 }
                 rows[tag] = row
+                screen.addPreference(row)
+            }
+        }
+
+        runCatching {
+            val enabled = isBlocklistEnabled(prefs)
+            val switch = runCatching {
+                SwitchPreferenceCompat(context).apply {
+                    this.title = "屏蔽词总开关"
+                    summary = "关闭后：标签屏蔽列表和搜索筛选里的屏蔽词全部不生效"
+                    isChecked = enabled
+                    setOnPreferenceChangeListener { _, newValue ->
+                        setBlocklistEnabled(newValue as Boolean, prefs)
+                        true
+                    }
+                }
+            }.getOrNull()
+            if (switch != null) {
+                screen.addPreference(switch)
+            } else {
+                val row = EditTextPreference(context).apply {
+                    this.title = if (enabled) "✓ 屏蔽词总开关（已开启）" else "✗ 屏蔽词总开关（已关闭）"
+                    summary = "点击切换总开关"
+                    setOnPreferenceClickListener {
+                        val next = !isBlocklistEnabled(prefs)
+                        setBlocklistEnabled(next, prefs)
+                        this.title = if (next) "✓ 屏蔽词总开关（已开启）" else "✗ 屏蔽词总开关（已关闭）"
+                        true
+                    }
+                }
                 screen.addPreference(row)
             }
         }
@@ -510,6 +642,40 @@ class Hitomi : HttpSource(), ConfigurableSource {
 
         runCatching {
             EditTextPreference(context).apply {
+                key = MIN_PAGES_KEY
+                title = "最少页数（0=不限）"
+                summary = "只显示页数不少于该值的作品"
+                setDefaultValue("0")
+                setOnPreferenceChangeListener { _, newValue ->
+                    val value = (newValue as String).trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    memoryMinPages = value
+                    memoryMinPagesSet = true
+                    writeState("hitomi_min_pages.txt", value.toString())
+                    prefs?.edit()?.putString(MIN_PAGES_KEY, value.toString())?.apply()
+                    true
+                }
+            }.let(screen::addPreference)
+        }
+
+        runCatching {
+            EditTextPreference(context).apply {
+                key = MAX_PAGES_KEY
+                title = "最多页数（0=不限）"
+                summary = "只显示页数不超过该值的作品"
+                setDefaultValue("0")
+                setOnPreferenceChangeListener { _, newValue ->
+                    val value = (newValue as String).trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    memoryMaxPages = value
+                    memoryMaxPagesSet = true
+                    writeState("hitomi_max_pages.txt", value.toString())
+                    prefs?.edit()?.putString(MAX_PAGES_KEY, value.toString())?.apply()
+                    true
+                }
+            }.let(screen::addPreference)
+        }
+
+        runCatching {
+            EditTextPreference(context).apply {
                 key = BLACK_KEY
                 title = "作品黑名单"
                 summary = "填作品 ID、链接或标题关键词，多个用逗号分隔；删掉即可恢复"
@@ -568,21 +734,25 @@ class Hitomi : HttpSource(), ConfigurableSource {
 
             val normalized = normalizeChips(query)
             val terms = parseTerms(normalized)
-            val filterBlock = filters.filterIsInstance<BlockFilter>().firstOrNull()?.state.orEmpty()
             val blockPrefs = appPrefs()
-            val storedBlock = blockPrefs?.getString(BLOCK_KEY, null)
-            val fileBlock = readState("hitomi_block.txt")
-            val persistentBlock = when {
-                memoryBlocklistSet -> memoryBlocklist
-                !storedBlock.isNullOrBlank() -> storedBlock
-                fileBlock.isNotBlank() -> fileBlock
-                else -> ""
+            val blockTerms = if (!isBlocklistEnabled(blockPrefs)) {
+                emptyList()
+            } else {
+                val filterBlock = filters.filterIsInstance<BlockFilter>().firstOrNull()?.state.orEmpty()
+                val storedBlock = blockPrefs?.getString(BLOCK_KEY, null)
+                val fileBlock = readState("hitomi_block.txt")
+                val persistentBlock = when {
+                    memoryBlocklistSet -> memoryBlocklist
+                    !storedBlock.isNullOrBlank() -> storedBlock
+                    fileBlock.isNotBlank() -> fileBlock
+                    else -> ""
+                }
+                val combinedBlock = listOf(persistentBlock, filterBlock)
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .joinToString(",")
+                parseBlockTerms(combinedBlock)
             }
-            val combinedBlock = listOf(persistentBlock, filterBlock)
-                .filter { it.isNotBlank() }
-                .distinct()
-                .joinToString(",")
-            val blockTerms = parseBlockTerms(combinedBlock)
             val languageTerm = terms.firstOrNull { it.area == "language" && !it.negative }
             val searchLang = languageTerm?.value ?: lang
             val positives = terms.filter { !it.negative && it !== languageTerm }
@@ -1588,8 +1758,24 @@ class Hitomi : HttpSource(), ConfigurableSource {
         }
 
         val rules = mangaBlacklistRules()
-        val mangas = ids.mapNotNull { blockCache.remove(it) }
+        var mangas = ids.mapNotNull { blockCache.remove(it) }
             .filter { !isBlockedManga(it, rules) }
+
+        val (minPages, maxPages) = pageRange(appPrefs())
+        if (minPages > 0 || maxPages > 0) {
+            val countIds = mangas.mapNotNull { manga ->
+                manga.url.substringAfterLast('/').filter { it.isDigit() }.toIntOrNull()
+            }
+            fetchPageCounts(countIds)
+            mangas = mangas.filter { manga ->
+                val id = manga.url.substringAfterLast('/').filter { it.isDigit() }.toIntOrNull()
+                val pages = id?.let { pageCountCache[it] }
+                pages == null || (
+                    (minPages == 0 || pages >= minPages) &&
+                        (maxPages == 0 || pages <= maxPages)
+                    )
+            }
+        }
         return MangasPage(mangas, hasNext)
     }
 
