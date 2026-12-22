@@ -1,4 +1,4 @@
-name: Build Hitomi APK
+name: Build Extensions APK
 
 on:
   push:
@@ -53,32 +53,39 @@ jobs:
         env:
           KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
           KEYSTORE_ALIAS: hitomi
-        run: gradle :src-zh-hitomi:assembleRelease --no-daemon
+        run: gradle :src-zh-hitomi:assembleRelease :src-zh-hanime1:assembleRelease --no-daemon
 
-      - name: Rename APK
-        run: cp src/zh/hitomi/build/outputs/apk/release/src-zh-hitomi-release.apk hitomi-zh.apk
+      - name: Rename APKs
+        run: |
+          cp src/zh/hitomi/build/outputs/apk/release/src-zh-hitomi-release.apk hitomi-zh.apk
+          cp src/zh/hanime1/build/outputs/apk/release/src-zh-hanime1-release.apk hanime1-zh.apk
 
       - name: Generate repository index
         env:
           REPO: ${{ github.repository }}
           KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          HANIME_VERSION_CODE: '1'
         run: python3 scripts/make_index.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: hitomi-zh
-          path: hitomi-zh.apk
+          name: extensions
+          path: |
+            hitomi-zh.apk
+            hanime1-zh.apk
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: Hitomi 中文源（最新）
+          name: Tachimanga 中文源扩展（最新）
           body: |
-            自动构建的 Tachimanga 用 Hitomi 扩展。
-            下载 hitomi-zh.apk 后，在 Tachimanga 的「浏览 → 扩展 → +」里导入。
-          files: hitomi-zh.apk
+            自动构建的 Tachimanga 扩展：Hitomi.la / Hanime1.me。
+            下载对应 APK 后，在 Tachimanga 的「浏览 → 扩展 → +」里导入。
+          files: |
+            hitomi-zh.apk
+            hanime1-zh.apk
           make_latest: true
 
       - name: Publish extension repo branch

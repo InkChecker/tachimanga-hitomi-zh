@@ -7,3 +7,5 @@ local.properties
 signing/
 *.keystore
 keystore.b64
+*.apk
+public/
